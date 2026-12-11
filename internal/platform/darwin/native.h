@@ -269,6 +269,13 @@ enum {
 };
 
 typedef struct {
+    float x;
+    float y;
+    float width;
+    float height;
+} viva_accessibility_rect;
+
+typedef struct {
     uint8_t role;
     float x;
     float y;
@@ -310,6 +317,8 @@ typedef struct {
     int selection_start;
     int selection_end;
     int text_length;
+    const viva_accessibility_rect *selection_bounds;
+    size_t selection_bounds_count;
     // A column header's sort: 0 none, 1 ascending, 2 descending (gfx.SortDirection).
     int sort_direction;
 } viva_accessibility_node;
@@ -461,6 +470,8 @@ typedef struct {
  * are. Safe from any thread; off the main thread it waits for it. */
 int viva_monitors(viva_monitor *out, int capacity);
 int viva_application_set_title(void *window, const char *title);
+int viva_application_minimize_window(void *window);
+int viva_application_set_document_identity(void *window, const char *path, int edited);
 int viva_application_fullscreen(void *window);
 int viva_application_set_always_on_top(void *window, int enabled);
 int viva_application_change_decoration(void *window, int decorated);
