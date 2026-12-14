@@ -210,14 +210,21 @@ func TestDesktopCommandsPreserveArguments(t *testing.T) {
 }
 
 func TestFileDialogArguments(t *testing.T) {
-	filters := []FileFilter{{Name: "Text", Pattern: "*.txt; *.md"}}
+	filters := []FileFilter{
+		{Name: "Text", Pattern: "*.txt; *.md"},
+		{Name: "All", Pattern: "*.*"},
+	}
 	zenity, separator, err := openDialogArguments("zenity", OpenFileOptions{
 		Title: "Open", Filters: filters, AllowMultiple: true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantZenity := []string{"--file-selection", "--title=Open", "--multiple", "--separator=" + dialogSeparator, "--file-filter=Text | *.txt *.md"}
+	wantZenity := []string{
+		"--file-selection", "--title=Open", "--multiple", "--separator=" + dialogSeparator,
+		"--file-filter=Text | *.txt *.TXT *.md *.MD",
+		"--file-filter=All | *",
+	}
 	if !reflect.DeepEqual(zenity, wantZenity) || separator != dialogSeparator {
 		t.Fatalf("zenity = %#v, separator = %q", zenity, separator)
 	}
@@ -227,17 +234,28 @@ func TestFileDialogArguments(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantKDialog := []string{"--getopenfilename", "", "*.txt *.md|Text", "--multiple", "--separate-output", "--title", "Open"}
+	wantKDialog := []string{"--getopenfilename", "", "Text (*.txt *.TXT *.md *.MD)\nAll (*)", "--multiple", "--separate-output", "--title", "Open"}
 	if !reflect.DeepEqual(kdialog, wantKDialog) || separator != "\n" {
 		t.Fatalf("kdialog = %#v, separator = %q", kdialog, separator)
 	}
+	portal, err := portalFilters(filters)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPortal := []portalFilter{
+		{name: "Text", patterns: []string{"*.txt", "*.TXT", "*.md", "*.MD"}},
+		{name: "All", patterns: []string{"*"}},
+	}
+	if !reflect.DeepEqual(portal, wantPortal) {
+		t.Fatalf("portal = %#v, want %#v", portal, wantPortal)
+	}
 	save, err := saveDialogArguments("zenity", SaveFileOptions{
-		Title: "Save", SuggestedName: "notes", DefaultExtension: ".txt", Filters: filters,
+		Title: "Save", SuggestedName: "notes", DefaultExtension: ".txt", Filters: filters[:1],
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(save, []string{"--file-selection", "--save", "--confirm-overwrite", "--title=Save", "--filename=notes.txt", "--file-filter=Text | *.txt *.md"}) {
+	if !reflect.DeepEqual(save, []string{"--file-selection", "--save", "--confirm-overwrite", "--title=Save", "--filename=notes.txt", "--file-filter=Text | *.txt *.TXT *.md *.MD"}) {
 		t.Fatalf("save arguments = %#v", save)
 	}
 	zenityDirectory, err := openDirectoryDialogArguments("zenity", OpenDirectoryOptions{Title: "Choose folder"}, false)

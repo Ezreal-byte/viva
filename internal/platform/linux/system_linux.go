@@ -1077,11 +1077,12 @@ func dialogFilter(filters []FileFilter, backend string) ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
+		patterns = linuxFilterPatterns(patterns)
 		switch backend {
 		case "zenity":
 			result = append(result, "--file-filter="+filter.Name+" | "+strings.Join(patterns, " "))
 		case "kdialog":
-			result = append(result, strings.Join(patterns, " ")+"|"+filter.Name)
+			result = append(result, filter.Name+" ("+strings.Join(patterns, " ")+")")
 		default:
 			return nil, fmt.Errorf("linux: unknown file dialog backend %q", backend)
 		}
@@ -1097,9 +1098,56 @@ func portalFilters(filters []FileFilter) ([]portalFilter, error) {
 		if err != nil {
 			return nil, err
 		}
-		result = append(result, portalFilter{name: filter.Name, patterns: patterns})
+		result = append(result, portalFilter{name: filter.Name, patterns: linuxFilterPatterns(patterns)})
 	}
 	return result, nil
+}
+
+// linuxFilterPatterns adapts cross-platform file patterns for Linux file
+// choosers: "*.*" becomes "*" so extensionless files stay visible, and ASCII
+// extension globs like "*.png" also include uppercase "*.PNG" because GTK and
+// xdg-desktop-portal glob matching is case-sensitive.
+func linuxFilterPatterns(patterns []string) []string {
+	result := make([]string, 0, len(patterns)*2)
+	seen := make(map[string]struct{}, len(patterns)*2)
+	add := func(pattern string) {
+		if _, ok := seen[pattern]; ok {
+			return
+		}
+		seen[pattern] = struct{}{}
+		result = append(result, pattern)
+	}
+	for _, pattern := range patterns {
+		if pattern == "*.*" {
+			add("*")
+			continue
+		}
+		add(pattern)
+		if ext, ok := asciiExtensionGlob(pattern); ok {
+			add("*." + strings.ToLower(ext))
+			add("*." + strings.ToUpper(ext))
+		}
+	}
+	return result
+}
+
+func asciiExtensionGlob(pattern string) (string, bool) {
+	if !strings.HasPrefix(pattern, "*.") || len(pattern) <= 2 {
+		return "", false
+	}
+	ext := pattern[2:]
+	hasLetter := false
+	for i := 0; i < len(ext); i++ {
+		c := ext[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z':
+			hasLetter = true
+		case c >= '0' && c <= '9':
+		default:
+			return "", false
+		}
+	}
+	return ext, hasLetter
 }
 
 // portalParent names the window a dialog belongs to in the portal's terms, so that the
