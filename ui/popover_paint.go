@@ -20,7 +20,7 @@ import (
 //		p := f.Popover(filter, ui.PopoverSpec{Scope: popScope, DismissID: dismissID}).Children(func() { ... })
 //		if p.Dismissed() { m.open = false }
 //	}
-func framePopover(f *Frame, Anchor Box, spec PopoverSpec) Box {
+func framePopover(f *Frame, Anchor base.PopupAnchor, spec PopoverSpec) Box {
 	metrics := f.Palette.Metrics
 	look := components.PopoverRecipe(f.Palette)
 	if spec.Radius > 0 {
@@ -41,13 +41,13 @@ func framePopover(f *Frame, Anchor Box, spec PopoverSpec) Box {
 	b := f.Popup()
 	switch spec.Side {
 	case components.PopoverTop:
-		b.AboveBox(Anchor, offset, align)
+		Anchor.Above(b, offset, align)
 	case components.PopoverRight:
-		b.BesideBox(Anchor, offset, align)
+		Anchor.Beside(b, offset, align)
 	case components.PopoverLeft:
-		b.BesideLeftBox(Anchor, offset, align)
+		Anchor.BesideLeft(b, offset, align)
 	default:
-		b.BelowBox(Anchor, offset, align)
+		Anchor.Below(b, offset, align)
 	}
 	b.N().PlaceShift = spec.AlignOffset
 	padding := spec.Padding
@@ -56,6 +56,9 @@ func framePopover(f *Frame, Anchor Box, spec PopoverSpec) Box {
 	}
 	b.Width(width).Pad(padding).Gap(metrics.GapItem).
 		Background(look.Fill).Border(1, look.Border).Radius(look.Radius).Shadow(look.Shadow)
+	if spec.MatchAnchorWidth {
+		b.MatchAnchorWidth()
+	}
 	// Within the frame less the margin the components keep from its edges.
 	margin := spec.Margin
 	if margin <= 0 {
@@ -70,7 +73,7 @@ func framePopover(f *Frame, Anchor Box, spec PopoverSpec) Box {
 	n.Flags |= FlagPopover
 	f.SetPaintPopoverFn(paintPopover)
 	n.Aux = int32(len(base.WidgetsOf(f).GetPopovers()))
-	base.WidgetsOf(f).SetPopovers(append(base.WidgetsOf(f).GetPopovers(), base.NewPopoverDecl(spec, Anchor.GetI(), layer)))
+	base.WidgetsOf(f).SetPopovers(append(base.WidgetsOf(f).GetPopovers(), base.NewPopoverDecl(spec, Anchor, layer)))
 	return b
 }
 
@@ -83,6 +86,13 @@ func paintPopover(f *Frame, i int32, n *Node) {
 	layer := d.GetLayer()
 	canvas.PushLayer(layer)
 	canvas.PushFocusScope(spec.Scope)
+	// A panel opened inside a trap, such as a dialog's, lies outside that trap's
+	// scope: it takes the trap itself while it is open, as a Select's list does,
+	// or the dialog's controls would take the presses aimed at the panel. On a
+	// page with no trap it stays the non-modal panel it is.
+	if !canvas.TrappedFocusScope().IsZero() {
+		canvas.TrapFocus(spec.Scope)
+	}
 	canvas.ReturnFocus(spec.Scope)
 	if !spec.InitialFocusID.IsZero() && !base.WidgetsOf(f).PopoverAsked(PopoverFocusAskFor(spec)) {
 		// As AutoFocus is: the keyboard is asked for as the panel opens, not on
@@ -97,7 +107,7 @@ func paintPopover(f *Frame, i int32, n *Node) {
 			Role: gfx.RoleButton, SkipFocus: true, Backdrop: true, PassPrimary: pass, PassSecondary: pass,
 		})
 		if !spec.KeepOpenOnAnchor {
-			canvas.HitWithOptions(spec.DismissID, f.Nodes[d.Anchor].Rect, "Dismiss popover", gfx.HitOptions{
+			canvas.HitWithOptions(spec.DismissID, d.AnchorBounds(f), "Dismiss popover", gfx.HitOptions{
 				Role: gfx.RoleButton, SkipFocus: true, Backdrop: true, PassSecondary: pass,
 			})
 		}
@@ -108,7 +118,7 @@ func paintPopover(f *Frame, i int32, n *Node) {
 	base.WidgetsOf(f).SetLayer(layer)
 	n.Flags &^= FlagPopover
 	if !spec.Instant {
-		presence, pivot := components.PopupMotion(f.Palette, n.Rect, f.Nodes[d.Anchor].Rect)
+		presence, pivot := components.PopupMotion(f.Palette, n.Rect, d.AnchorBounds(f))
 		canvas.BeginPresence(spec.Scope, 0, presence, pivot)
 	}
 	f.PaintChild(i)

@@ -225,6 +225,7 @@ func (runtime *runtime) mount() {
 	runtime.measurer.SetInvalidate(func() {
 		clearLines()
 		runtime.metrics.clear()
+		runtime.requestFrame()
 	})
 	runtime.metrics = newTextMetrics(runtime.measurer)
 	runtime.painter = newPainter(runtime.canvas, &runtime.config)
@@ -536,13 +537,16 @@ func (runtime *runtime) bindEvents() {
 			}
 			return nil
 		}
+		// pagehide is the end of a page that is not kept in the back/forward
+		// cache. The unload event is not listened to: browsers deprecate it,
+		// a permissions policy can forbid it (Chromium reports a listener as
+		// a policy violation), and it keeps a page out of that cache.
 		runtime.window.Call("addEventListener", "pagehide", js.FuncOf(func(_ js.Value, args []js.Value) any {
 			if len(args) > 0 && args[0].Get("persisted").Bool() {
 				return nil
 			}
 			return closed(js.Value{}, args)
 		}))
-		runtime.window.Call("addEventListener", "unload", js.FuncOf(closed))
 	}
 	if runtime.config.OnFileDrop != nil {
 		runtime.bindFileDrop()
@@ -759,6 +763,27 @@ func (runtime *runtime) bindEvents() {
 			if key, ok := webKey(event.Get("key").String()); ok && !event.Get("isComposing").Bool() &&
 				(key == input.KeyTab || placedRowKey(runtime.painter.textInput, key, modifiers)) {
 				event.Call("preventDefault")
+				if runtime.painter.keyDown(gfx.KeyEvent{
+					Key:       key,
+					Modifiers: modifiers,
+					Repeat:    event.Get("repeat").Bool(),
+				}) {
+					runtime.requestFrame()
+				}
+			}
+			// Escape and Enter still reach the application while a field has the
+			// keyboard: Escape dismisses an overlay behind the field, and Enter
+			// is what the field's form or list acts on. Enter is not prevented,
+			// so a multiline field still gets its newline.
+			keyName := event.Get("key").String()
+			if !composing && (keyName == "Escape" || keyName == "Enter") {
+				if keyName == "Escape" {
+					event.Call("preventDefault")
+				}
+				key := input.KeyEscape
+				if keyName == "Enter" {
+					key = input.KeyEnter
+				}
 				if runtime.painter.keyDown(gfx.KeyEvent{
 					Key:       key,
 					Modifiers: modifiers,

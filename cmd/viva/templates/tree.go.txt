@@ -24,6 +24,9 @@ type Tree struct {
 	indent     float32
 	disclosure TreeDisclosure
 	selected   gfx.Color // zero is the theme's Accent
+	// selectedForeground is the selected row's disclosure ink; zero is the
+	// theme's MutedForeground.
+	selectedForeground gfx.Color
 }
 
 // TreeRow is the geometry reserved for caller-owned row content.
@@ -86,6 +89,14 @@ func (tree Tree) SelectedColor(color gfx.Color) Tree {
 	return tree
 }
 
+// SelectedForeground inks the selected row's disclosure in color instead of the
+// theme's MutedForeground, for a selected fill too light to read that ink on. A
+// zero color keeps the theme's; rows that are not selected keep it either way.
+func (tree Tree) SelectedForeground(color gfx.Color) Tree {
+	tree.selectedForeground = color
+	return tree
+}
+
 // Item paints one visible row and returns its caller-owned content area. The
 // component never walks children or allocates a backing model.
 func (tree *Tree) Item(item TreeItem) TreeRow {
@@ -125,6 +136,9 @@ func (tree *Tree) Item(item TreeItem) TreeRow {
 	if item.Branch {
 		contentX += tree.disclosureSlot()
 		color := tree.theme.MutedForeground
+		if item.Selected && tree.selectedForeground != (gfx.Color{}) {
+			color = tree.selectedForeground
+		}
 		if item.Disabled {
 			color.Alpha *= 0.50
 		}
