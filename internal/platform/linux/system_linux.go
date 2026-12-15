@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -1092,15 +1093,38 @@ func dialogFilter(filters []FileFilter, backend string) ([]string, error) {
 
 // portalFilters is the file chooser portal's form of the filters.
 func portalFilters(filters []FileFilter) ([]portalFilter, error) {
+	return portalFiltersForDesktop(filters, os.Getenv("XDG_CURRENT_DESKTOP"))
+}
+
+func portalFiltersForDesktop(filters []FileFilter, desktop string) ([]portalFilter, error) {
+	ukui := desktopHasToken(desktop, "UKUI")
 	result := make([]portalFilter, 0, len(filters))
 	for index, filter := range filters {
 		patterns, err := splitFilterPatterns(index, filter.Name, filter.Pattern)
 		if err != nil {
 			return nil, err
 		}
-		result = append(result, portalFilter{name: filter.Name, patterns: linuxFilterPatterns(patterns)})
+		patterns = linuxFilterPatterns(patterns)
+		if ukui && len(patterns) > 1 {
+			// xdg-desktop-portal-ukui (3.26.x on Kylin V10 SP1) overwrites its
+			// glob string inside the per-pattern loop (operator= instead of +=),
+			// dropping every pattern except the last. Joining the globs into a
+			// single space-separated entry passes xdg-desktop-portal validation
+			// and lets UKUI's QString::split(' ') extract every extension.
+			patterns = []string{strings.Join(patterns, " ")}
+		}
+		result = append(result, portalFilter{name: filter.Name, patterns: patterns})
 	}
 	return result, nil
+}
+
+func desktopHasToken(desktop, want string) bool {
+	for _, token := range strings.Split(desktop, ":") {
+		if strings.EqualFold(strings.TrimSpace(token), want) {
+			return true
+		}
+	}
+	return false
 }
 
 // linuxFilterPatterns adapts cross-platform file patterns for Linux file

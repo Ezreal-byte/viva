@@ -238,7 +238,7 @@ func TestFileDialogArguments(t *testing.T) {
 	if !reflect.DeepEqual(kdialog, wantKDialog) || separator != "\n" {
 		t.Fatalf("kdialog = %#v, separator = %q", kdialog, separator)
 	}
-	portal, err := portalFilters(filters)
+	portal, err := portalFiltersForDesktop(filters, "GNOME")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -248,6 +248,17 @@ func TestFileDialogArguments(t *testing.T) {
 	}
 	if !reflect.DeepEqual(portal, wantPortal) {
 		t.Fatalf("portal = %#v, want %#v", portal, wantPortal)
+	}
+	ukuiPortal, err := portalFiltersForDesktop(filters, "UKUI")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantUKUI := []portalFilter{
+		{name: "Text", patterns: []string{"*.txt *.TXT *.md *.MD"}},
+		{name: "All", patterns: []string{"*"}},
+	}
+	if !reflect.DeepEqual(ukuiPortal, wantUKUI) {
+		t.Fatalf("ukui portal = %#v, want %#v", ukuiPortal, wantUKUI)
 	}
 	save, err := saveDialogArguments("zenity", SaveFileOptions{
 		Title: "Save", SuggestedName: "notes", DefaultExtension: ".txt", Filters: filters[:1],
