@@ -199,7 +199,9 @@ func (m *model) page() {
   `.Body(fn)` and `.Footer(fn)` declare it, and `.Dismissed()` reports the closing click. Do not write an Escape handler
   for any of these; they dismiss themselves.
 - A popup of your own: `ui.Popover(anchor, &m.open, ui.PopoverSpec{Width: 220, Align: ui.Start}, body)`; it opens off its anchor,
-  flips when there is no room, closes on Escape or an outside press, and gives the focus back. A floating region that
+  flips when there is no room, closes on Escape or an outside press, and gives the focus back. `MatchAnchorWidth` makes the
+  panel as wide as its anchor: set `ui.PopoverSpec{MatchAnchorWidth: true}`, or call `.MatchAnchorWidth()` on a popup a
+  component declares. A floating region that
   is none of these is `ui.Overlay(ui.OverlaySpec{Band: ui.LayerPaneChrome, Bounds: r})` (or `ui.LayerDrag` for a
   drag ghost): it takes no room, paints after the page and below Viva's menus and dialogs, and its children are page
   elements. Its empty surface lets presses through unless a `Canvas.Block` covers it. Do not build a popup from a
@@ -245,7 +247,7 @@ func (m *model) page() {
   `ui/marker`, `ui/skeleton`, `ui/aspectratio`, `ui/questionnaire`, `ui/messagescroller`, `ui/message`,
   `ui/inputgroup`, `ui/inputotp`, `ui/multiselect`, `ui/hierarchypicker`, `ui/buttongroup`, `ui/togglegroup`,
   `ui/steps`, `ui/descriptions`, `ui/timeline`, `ui/rate`, `ui/inputnumber`, `ui/datepicker`, `ui/timepicker`,
-  `ui/transfer`, `ui/alert`, `ui/tag`, `ui/breadcrumb`, `ui/card`, `ui/empty`, `ui/result`, `ui/pagination`, `ui/editabletabs`, `ui/popconfirm`, `ui/divider`, `ui/typography`, `ui/validate`, `ui/upload`, `ui/anchor`, `ui/comment`, `ui/imagepreview`, `ui/mentions`, `ui/tour`, `ui/overflowlist`, `ui/statistic`, `ui/inputtag`, `ui/autocomplete`, `ui/indicator`.
+  `ui/transfer`, `ui/alert`, `ui/tag`, `ui/breadcrumb`, `ui/card`, `ui/empty`, `ui/result`, `ui/pagination`, `ui/editabletabs`, `ui/popconfirm`, `ui/divider`, `ui/typography`, `ui/validate`, `ui/upload`, `ui/anchor`, `ui/comment`, `ui/imagepreview`, `ui/mentions`, `ui/tour`, `ui/overflowlist`, `ui/overflowtext`, `ui/statistic`, `ui/inputtag`, `ui/autocomplete`, `ui/indicator`.
 - For read-only selectable output, keep a `textview.View` in the model and call
   `m.output.Declare(textview.Spec{Source: lines, Scroll: true})`. The caller owns the
   lines, spans and actions; `ui/textview` owns selection and drawing without an editing model.
@@ -482,6 +484,9 @@ func (m *model) page() {
   italic face stays upright. `Strike()` draws a one-pixel line in the text's color through the middle of every line
   it breaks into, from its first glyph to its last, as Markdown does for ~~struck~~ text: it changes no width, so a
   struck Text keeps the layout it had upright.
+- A clipped row label can reveal in place on hover, without a popup or a new hit: keep an `overflowtext.Reveal` per label in the model and call
+  `m.reveals[i].Label(name, overflowtext.Spec{Owner: tree.RowID(i), Background: rowColor, Height: tree.HeightOf(tree.Node(i), ui.PageTheme()), Fade: 12, Limit: 40})`
+  inside a clipped pane. The row keeps its layout, hits and focus; `.Ellipsis().EllipsisTooltip(true)` stays for text that ellipsizes in its own box.
 
 ### Buttons and controls
 
