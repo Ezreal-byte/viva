@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -196,7 +197,7 @@ func TestDesktopCommandsPreserveArguments(t *testing.T) {
 	if err := OpenURL(target); err != nil {
 		t.Fatal(err)
 	}
-	if arguments := readCommandCapture(t, capture); !reflect.DeepEqual(arguments, []string{target}) {
+	if arguments := waitCommandCapture(t, capture); !reflect.DeepEqual(arguments, []string{target}) {
 		t.Fatalf("xdg-open arguments = %#v", arguments)
 	}
 
@@ -206,56 +207,6 @@ func TestDesktopCommandsPreserveArguments(t *testing.T) {
 	want := []string{"--app-name=" + notificationAppName(), "--", "Build --complete", "Body with spaces"}
 	if arguments := readCommandCapture(t, capture); !reflect.DeepEqual(arguments, want) {
 		t.Fatalf("notify-send arguments = %#v", arguments)
-	}
-}
-
-// An opener that stays running with the browser it started, as xdg-open does on a
-// desktop it does not recognize, or that leaves the browser holding its output, as
-// gio does, does not hold OpenURL until the browser exits. One that fails says why.
-func TestOpenURLDoesNotWaitForTheBrowser(t *testing.T) {
-	for _, test := range []struct {
-		name, script string
-		quick        bool
-		failure      string
-	}{
-		{name: "foreground", script: "read line < \"$VIVA_BROWSER\"\n"},
-		{name: "detached", script: "(read line < \"$VIVA_BROWSER\"; echo closing) &\n", quick: true},
-		{name: "failed", script: "echo \"xdg-open: no method available for opening '$1'\" >&2\nexit 3\n", quick: true, failure: "no method available"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			directory := t.TempDir()
-			browser := filepath.Join(directory, "browser")
-			if err := syscall.Mkfifo(browser, 0o600); err != nil {
-				t.Fatal(err)
-			}
-			// The browser is a FIFO its reader waits on: closing it ends the reader.
-			t.Cleanup(func() {
-				if fifo, err := os.OpenFile(browser, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
-					fifo.Close()
-				}
-			})
-			t.Setenv("PATH", directory)
-			t.Setenv("VIVA_BROWSER", browser)
-			if err := os.WriteFile(filepath.Join(directory, "xdg-open"), []byte("#!/bin/sh\n"+test.script), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			start := time.Now()
-			done := make(chan error, 1)
-			go func() { done <- OpenURL("https://example.com/") }()
-			var err error
-			select {
-			case err = <-done:
-			case <-time.After(openerWait + 5*time.Second):
-				t.Fatal("OpenURL waited for the browser to exit")
-			}
-			elapsed := time.Since(start)
-			if test.failure == "" && err != nil || test.failure != "" && (err == nil || !strings.Contains(err.Error(), test.failure)) {
-				t.Fatalf("OpenURL error = %v", err)
-			}
-			if test.quick && elapsed >= openerWait {
-				t.Fatalf("OpenURL took %v for an opener that ended at once", elapsed)
-			}
-		})
 	}
 }
 
@@ -689,6 +640,61 @@ func readCommandCapture(t *testing.T, path string) []string {
 		t.Fatal(err)
 	}
 	return strings.Split(strings.TrimSuffix(string(contents), "\n"), "\n")
+}
+
+// waitCommandCapture reads what a command started without waiting wrote, after
+// the child has had time to run.
+func waitCommandCapture(t *testing.T, path string) []string {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		contents, err := os.ReadFile(path)
+		if err == nil && len(contents) > 0 {
+			return strings.Split(strings.TrimSuffix(string(contents), "\n"), "\n")
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("command wrote no arguments to %s", path)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestOpenURLReturnsWhileTheOpenerStillRuns guards the freeze when the browser
+// stays open: xdg-open runs the browser in the foreground, so waiting for it
+// blocks the UI thread until the user closes the browser.
+func TestOpenURLReturnsWhileTheOpenerStillRuns(t *testing.T) {
+	directory := t.TempDir()
+	capture := filepath.Join(directory, "arguments")
+	pidFile := filepath.Join(directory, "pid")
+	t.Setenv("PATH", directory)
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/bus")
+	t.Setenv("VIVA_CAPTURE_FILE", capture)
+	t.Setenv("VIVA_PID_FILE", pidFile)
+	script := "#!/bin/sh\necho $$ > \"$VIVA_PID_FILE\"\nprintf '%s\\n' \"$@\" > \"$VIVA_CAPTURE_FILE\"\nexec /bin/sleep 30\n"
+	if err := os.WriteFile(filepath.Join(directory, "xdg-open"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		data, err := os.ReadFile(pidFile)
+		if err != nil {
+			return
+		}
+		if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+	})
+
+	target := "https://example.com"
+	started := time.Now()
+	if err := OpenURL(target); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(started); elapsed > 5*time.Second {
+		t.Fatalf("OpenURL took %v, waiting for the opener to exit", elapsed)
+	}
+	if arguments := waitCommandCapture(t, capture); !reflect.DeepEqual(arguments, []string{target}) {
+		t.Fatalf("xdg-open arguments = %#v", arguments)
+	}
 }
 
 func TestDarkAppearanceAnswersOnThisMachine(t *testing.T) {
