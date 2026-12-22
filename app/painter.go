@@ -31,8 +31,16 @@ const hoverOnlyReasons = frametrace.Pointer | frametrace.Animation | frametrace.
 // native label list, so an unchanged repaint performs no renderer work.
 type painter struct {
 	fullscreen bool
+	painting   bool
+	// handlingPointer says the application is handling a pointer event now, and
+	// handlingKind which: a platform starts a drag out of the window only from
+	// the handler of the press or the move that drags (see pressHandler).
+	handlingPointer bool
+	handlingKind    gfx.PointerEventKind
 	// reasons are the causes of the repaint being painted, or zero outside one.
 	reasons frametrace.Reason
+	// deferredReasons collects repaints requested inside the paint callback.
+	deferredReasons frametrace.Reason
 	// touch reads a finger's presses, pans and flings (touch.go).
 	touch touchState
 	// customTitlebar says the page draws the window's titlebar strip itself
@@ -75,6 +83,22 @@ type painter struct {
 	placeAnchor    int
 	placeUnit      int
 	placeUnitRange text.Range
+	// placeAll is the press that entered a field asking for SelectAllOnFocus
+	// (HitOptions.SelectAllOnFocus) and has not dragged since: its release keeps
+	// the whole value selected instead of placing the press's caret.
+	placeAll bool
+	// enteredText is the text field the keyboard last entered, so a paint after a
+	// Tab or an initial focus selects the whole value of one that asked for it
+	// once (see enterTextFocus). enteredSelectAll is whether that field's hit
+	// asked for it then: a hit that starts as another region with the same
+	// identity and becomes the field is an entry too.
+	enteredText      gfx.ID
+	enteredSelectAll bool
+	// pressModifiers and pressClicks are the press being held: what select-all
+	// on entry checks so that a Shift-click or a multi-click press that entered
+	// the field keeps the selection it extends from, or the word it takes.
+	pressModifiers gfx.Modifiers
+	pressClicks    int
 	nativeText     platform.TextInput
 	// keys follows the keys of a terminal that asked for releases (see
 	// TextInput.KeyReleases).
@@ -87,14 +111,15 @@ type painter struct {
 	frame       *framebuild.Builder
 	// accessibility is the payload the platform last received: each sync
 	// rewrites only the entries that changed, and publishes it when one did.
-	accessibility []platform.AccessibilityNode
+	accessibility        []platform.AccessibilityNode
+	accessibilityVersion uint64
 	// tails are the lengths of the hit lists at the last trim; see ReleaseTail.
-	tails      struct{ hitScratch, publishedHits, accessibility int }
+	tails      struct{ publishedHits, accessibility int }
 	reusedHits int                   // publishes that kept the previous regions and semantics
 	views      []platform.NativeView // the native views of this publish
 	lastViews  []platform.NativeView // the ones last sent
 	covers     []gfx.Rect            // backing of the views' Covers
-	hitScratch []gfx.Hit
+	sources    []semanticSource
 	// publishedHits is the hit list the regions and the semantic tree were last
 	// built from. Comparing it byte for byte (the strings keep the previous
 	// allocations alive, so equal pointers mean equal bytes) lets a repaint that
@@ -119,7 +144,7 @@ type painter struct {
 	// focusSettled is what was decided about the focus for the canvas as
 	// painted, so the publish of a repaint does not decide it again.
 	focusSettled  focusSettlement
-	labelNames    map[gfx.ID]string
+	labelNames    map[gfx.ID]int
 	labelNamePeak int
 	// controls draws the window buttons of a custom titlebar, on platforms where
 	// Viva does; it is nil otherwise.
@@ -160,10 +185,9 @@ type painter struct {
 	// noteFrameStart records that a frame is beginning, so the timer measures
 	// its interval from the start of the paint rather than from its end.
 	noteFrameStart func()
-	// coalesceInput asks the pointer and wheel paths to leave their repaint to
-	// the frame clock, so a burst of events becomes one frame. A window that
-	// presents immediately sets it; the headless driver does not.
-	coalesceInput    bool
+	// Native input joins the same paced wake as background work. A
+	// headless driver has no event loop and paints synchronously.
+	inputWaker       *platform.Waker
 	setClipboardText func(string)
 	// clipboardReader reads the system clipboard's text, for a menu's Paste.
 	clipboardReader func() (string, error)
@@ -378,7 +402,7 @@ func (painter *painter) pointerInputOf(event platform.PointerEvent, handled *boo
 			event.Button == gfx.PointerButtonPrimary && painter.focus.Router().PassesPrimary(event.X, event.Y))
 	result, focusChanged, edgeChanged := painter.pointerStep(event)
 	*handled = result.Handled
-	if passes {
+	if passes && !painter.painting {
 		if !result.Handled && painter.deliverClick(painter.pointer.Hovered(), pointerClickInfo(event)) {
 			result.Handled = true
 		}
@@ -458,32 +482,35 @@ func (painter *painter) pointerStep(event platform.PointerEvent) (result gfx.Eve
 
 	focusedBefore := painter.focus.Focused()
 	if event.Kind == platform.PointerDown {
+		painter.pressModifiers, painter.pressClicks = gfx.Modifiers(event.Modifiers), event.ClickCount
 		painter.pointer.Down(event.Button)
 		painter.focus.PointerDown(event.X, event.Y, painter.pointer.Hovered())
 	}
 
 	target, captured := painter.pointer.Delivery(gfx.PointerEventKind(event.Kind))
+	delivery := gfx.PointerEvent{
+		Kind: gfx.PointerEventKind(event.Kind), Button: event.Button, Modifiers: gfx.Modifiers(event.Modifiers),
+		X: event.X, Y: event.Y, ScreenX: event.ScreenX, ScreenY: event.ScreenY, Viewport: painter.size, Target: target, Captured: captured,
+		OnSurface: painter.onSurface, ClickCount: event.ClickCount, Device: event.Device, PointerID: event.PointerID,
+	}
+	// Saved and restored: a handler can be reentered by the events a native
+	// drag's own loop dispatches.
+	wasHandling, wasKind := painter.handlingPointer, painter.handlingKind
+	painter.handlingPointer, painter.handlingKind = true, delivery.Kind
 	if painter.onPointer != nil {
-		result = painter.onPointer(gfx.PointerEvent{
-			Kind: gfx.PointerEventKind(event.Kind), Button: event.Button, Modifiers: gfx.Modifiers(event.Modifiers),
-			X: event.X, Y: event.Y, ScreenX: event.ScreenX, ScreenY: event.ScreenY, Viewport: painter.size, Target: target, Captured: captured,
-			ClickCount: event.ClickCount, Device: event.Device, PointerID: event.PointerID,
-		})
+		result = painter.onPointer(delivery)
 	}
 	if !result.Handled && pointerIsDelivered(event.Kind, target, captured) {
-		if painter.deliverPointer(gfx.PointerEvent{
-			Kind: gfx.PointerEventKind(event.Kind), Button: event.Button, Modifiers: gfx.Modifiers(event.Modifiers),
-			X: event.X, Y: event.Y, ScreenX: event.ScreenX, ScreenY: event.ScreenY, Viewport: painter.size, Target: target, Captured: captured,
-			ClickCount: event.ClickCount, Device: event.Device, PointerID: event.PointerID,
-		}) {
+		if painter.deliverPointer(delivery) {
 			result.Handled, result.Repaint = true, true
 		}
 	}
+	painter.handlingPointer, painter.handlingKind = wasHandling, wasKind
 	painter.pointer.NoteHandled(gfx.PointerEventKind(event.Kind), result.Handled)
 	focusChanged = painter.applyEventResult(result)
 	if result.Handled {
 		// A handler owns this selection; the default drag must not resume.
-		painter.placing = false
+		painter.placing, painter.placeAll = false, false
 	} else if painter.placeCaret(event, event.Kind == platform.PointerDown && painter.focus.Focused() != focusedBefore) {
 		result.Repaint = true
 	}
@@ -533,7 +560,7 @@ func (painter *painter) placeCaret(event platform.PointerEvent, focusing bool) b
 	touch := event.Device == gfx.PointerTouch
 	switch event.Kind {
 	case platform.PointerDown:
-		painter.placing = false
+		painter.placing, painter.placeAll = false, false
 		if painter.focus.Focused().IsZero() || painter.pointer.Hovered() != painter.focus.Focused() {
 			return false
 		}
@@ -549,15 +576,26 @@ func (painter *painter) placeCaret(event platform.PointerEvent, focusing bool) b
 			return false
 		}
 	case platform.PointerUp:
-		placing := painter.placing
-		painter.placing = false
+		placing, all := painter.placing, painter.placeAll
+		painter.placing, painter.placeAll = false, false
 		if !placing {
+			return false
+		}
+		if all {
+			// The press entered the field and did not drag: the whole value it
+			// selected stays selected.
 			return false
 		}
 	default:
 		return false
 	}
 	context, placement, _ := painter.focusedTextField()
+	if event.Kind == platform.PointerDown && focusing {
+		// The press put the keyboard in this field, and it decides the selection
+		// that entry makes: enterTextFocus must not replace a Shift-click or a
+		// multi-click the press itself took.
+		painter.enteredText, painter.enteredSelectAll = context.ID, context.SelectAllOnFocus
+	}
 	ownLine := placement == nil && event.Kind == platform.PointerDown && focusing && !context.Terminal && !context.TypeAhead
 	held := event.Kind != platform.PointerDown && painter.placing // a drag of a press this method took
 	pointerPlacement := placement != nil || context.HideNativeOverlays && !context.Terminal && !context.TypeAhead
@@ -573,6 +611,13 @@ func (painter *painter) placeCaret(event platform.PointerEvent, focusing bool) b
 	input := painter.textInput(context)
 	if !ok || input == nil {
 		return false
+	}
+	if event.Kind == platform.PointerMove && painter.placeAll {
+		// Native motion events can repeat the press or stay within one glyph.
+		if index == painter.placeAnchor {
+			return false
+		}
+		painter.placeAll = false
 	}
 	if input.Editor != nil {
 		input.State = TextStateOf(input.Editor)
@@ -592,6 +637,15 @@ func (painter *painter) placeCaret(event platform.PointerEvent, focusing bool) b
 			}
 			painter.placing, painter.placeAnchor = true, anchor
 			selection.Selection = TextRange{Start: anchor, End: index}
+			return applySelection(input, selection)
+		}
+		if focusing && context.SelectAllOnFocus && event.ClickCount <= 1 && event.Modifiers == 0 {
+			// The press entered a field that selects its whole value: select it, and
+			// hold the press so its release keeps the selection. A drag from here
+			// clears placeAll and is the user's selection; the caret press that
+			// follows in a field already entered takes the branch below.
+			painter.placing, painter.placeAnchor, painter.placeAll = true, index, true
+			selection.Selection = TextRange{Start: 0, End: utf8.RuneCountInString(value)}
 			return applySelection(input, selection)
 		}
 		painter.placing, painter.placeAnchor = true, index
@@ -811,14 +865,19 @@ func (painter *painter) key(event platform.KeyEvent) (platform.Frame, error) {
 		repeat := event.Repeat
 		if event.Code != 0 && painter.keysWanted() {
 			again, _ := painter.keys.Press(input.HeldKey{
-				Code: event.Code, Key: event.Key, Text: event.Text, Target: painter.focus.Focused(), Win32: event.Win32,
+				Code: event.Code, Key: event.Key, Text: event.Text, Target: painter.focus.Focused(), Win32: event.Win32, AltGr: event.AltGr,
 			})
 			repeat = repeat || again
 		}
-		response = painter.onKey(gfx.KeyEvent{Key: gfx.Key(event.Key), Modifiers: gfx.Modifiers(event.Modifiers), Target: painter.focus.Focused(), Repeat: repeat, Text: event.Text, Typed: event.Typed, Win32: event.Win32})
+		response = painter.onKey(gfx.KeyEvent{Key: gfx.Key(event.Key), Modifiers: gfx.Modifiers(event.Modifiers), Target: painter.focus.Focused(), Repeat: repeat, Text: event.Text, Typed: event.Typed, Win32: event.Win32, AltGr: event.AltGr})
 	}
 	if modifier {
 		return painter.afterKeyResponse(response)
+	}
+	if response.ContinueTraversal && painter.painting {
+		// A native modal loop cannot traverse a partially declared page.
+		painter.applyEventResult(response)
+		return painter.repaint(frametrace.Key)
 	}
 	if response.ContinueTraversal {
 		// The application closed an overlay in this handler, so the same key has
@@ -899,7 +958,7 @@ func (painter *painter) releaseHeldKey(event platform.KeyEvent) (frame platform.
 		win32 = event.Win32
 	}
 	response := painter.onKey(gfx.KeyEvent{
-		Key: held.Key, Modifiers: gfx.Modifiers(event.Modifiers), Target: held.Target, Release: true, Text: held.Text, Win32: win32,
+		Key: held.Key, Modifiers: gfx.Modifiers(event.Modifiers), Target: held.Target, Release: true, Text: held.Text, Win32: win32, AltGr: held.AltGr || event.AltGr,
 	})
 	if !painter.applyEventResult(response) && !response.Repaint {
 		return platform.Frame{}, false, nil
@@ -919,7 +978,7 @@ func (painter *painter) releaseKeys() bool {
 	held := painter.keys.Take(storage[:0])
 	repaint := false
 	for index := len(held) - 1; index >= 0 && painter.onKey != nil; index-- {
-		response := painter.onKey(gfx.KeyEvent{Key: held[index].Key, Target: held[index].Target, Release: true, Text: held[index].Text})
+		response := painter.onKey(gfx.KeyEvent{Key: held[index].Key, Target: held[index].Target, Release: true, Text: held[index].Text, AltGr: held[index].AltGr})
 		repaint = painter.applyEventResult(response) || response.Repaint || repaint
 	}
 	return repaint
@@ -1141,7 +1200,7 @@ func (painter *painter) applyEventResult(result gfx.EventResult) bool {
 // canClick reports whether a click on a control has anywhere to go: whether the
 // last paint asked Clicked.
 func (painter *painter) canClick() bool {
-	return painter.paint != nil && painter.canvas.ListensForClicks()
+	return !painter.painting && painter.paint != nil && painter.canvas.ListensForClicks()
 }
 
 // deliverClick carries out a completed click on id and reports whether anything
@@ -1187,7 +1246,7 @@ func pointerIsDelivered(kind platform.PointerEventKind, target gfx.ID, captured 
 // are offered: hovering is read from Hovered, not delivered. A paint that never
 // asks costs nothing here.
 func (painter *painter) deliverPointer(event gfx.PointerEvent) bool {
-	if painter.paint == nil || !painter.canvas.ListensForPointer() {
+	if painter.painting || painter.paint == nil || !painter.canvas.ListensForPointer() {
 		return false
 	}
 	painter.canvas.BeginPointerPass(event)
@@ -1202,6 +1261,16 @@ func (painter *painter) deliverPointer(event gfx.PointerEvent) bool {
 // synchronizes the result with the retained renderer. The reason is what the
 // frame is painted for, as the frame trace reports it.
 func (painter *painter) repaint(reason frametrace.Reason) (platform.Frame, error) {
+	// A native dialog can pump focus and redraw messages while a click is
+	// still declaring the page. Resetting the canvas here would end that pass.
+	// Even posting a wake now could feed it straight back to the modal loop.
+	if painter.painting {
+		if reason == 0 {
+			reason = frametrace.System
+		}
+		painter.deferredReasons |= reason
+		return platform.Frame{}, nil
+	}
 	if painter.trace != nil {
 		// A touch step below may paint the frame itself, through a repaint of
 		// its own: the reason goes with whichever paints it.
@@ -1243,23 +1312,31 @@ func (painter *painter) repaint(reason frametrace.Reason) (platform.Frame, error
 
 // traceFrame writes the frame line of a frame just published.
 func (painter *painter) traceFrame(frame platform.Frame, publish time.Duration) {
-	labels := -1
-	if frame.TextLabels != nil {
-		labels = len(frame.TextLabels)
-	}
-	painter.trace.Frame(publish, frametrace.Frame{
+	stats := frametrace.Frame{
 		Instances: len(frame.Rectangles), Changed: frame.Update.Count, Rebuild: frame.Update.Rebuild, Shrink: frame.Update.Shrink,
-		Labels: labels, Accessibility: frame.Accessibility != nil, TextInput: frame.TextInput.Changed,
-		NativeViews: frame.NativeViews != nil,
-	})
+		Labels: -1, Accessibility: frame.Accessibility != nil, Nodes: len(frame.Accessibility),
+		TextInput: frame.TextInput.Changed, NativeViews: frame.NativeViews != nil,
+	}
+	if frame.TextLabels != nil {
+		stats.Labels = len(frame.TextLabels)
+		for i := range frame.TextLabels {
+			label := &frame.TextLabels[i]
+			stats.Runs += len(label.Runs)
+			if label.BitmapUpload && len(label.Bitmap) > 0 {
+				stats.Uploads++
+				stats.BitmapBytes += int64(len(label.Bitmap))
+			}
+		}
+	}
+	painter.trace.Frame(publish, stats)
 }
 
 // repaintAfterInput is repaint for a pointer or wheel event: a window that
 // coalesces input asks its frame clock for the next frame instead, so a burst
 // of events costs one paint and lands on the display's own cadence.
 func (painter *painter) repaintAfterInput(reason frametrace.Reason) (platform.Frame, error) {
-	if painter.coalesceInput && painter.scheduleFrame != nil {
-		painter.scheduleFrame(0, reason)
+	if painter.inputWaker != nil {
+		painter.inputWaker.WakeFor(reason)
 		if reason == frametrace.Pointer {
 			// The hit is already resolved. Update the cursor before a fast
 			// pass over a narrow control can come and go between frames.
@@ -1364,6 +1441,7 @@ func (painter *painter) paintCanvas() {
 	if painter.paint == nil {
 		return
 	}
+	painter.enterTextFocus()
 	painter.canvas.Reset()
 	if painter.scale > 0 {
 		painter.canvas.SetPixelScale(painter.scale)
@@ -1386,11 +1464,19 @@ func (painter *painter) paintCanvas() {
 		started = time.Now()
 	}
 	painter.canvas.BeginFrame()
+	painter.painting = true
 	painter.paint(painter.canvas, painter.size)
 	if painter.controls != nil && !painter.fullscreen {
 		painter.controls.paint(painter.canvas, painter.size)
 	}
 	painter.canvas.EndFrame()
+	painter.painting = false
+	if reasons := painter.deferredReasons; reasons != 0 {
+		painter.deferredReasons = 0
+		if painter.scheduleFrame != nil {
+			painter.scheduleFrame(0, reasons)
+		}
+	}
 	for range painter.canvas.Retries() {
 		frametrace.Retry()
 	}
@@ -1452,17 +1538,20 @@ func (painter *painter) publish() (platform.Frame, error) {
 	// A repaint that changed neither the hits, the focus, nor the text state
 	// keeps the payload from the previous publish.
 	structuresUnchanged := painter.structuresUnchanged()
+	accessibilityChanged := false
 	if !hitStructuresUnchanged || !structuresUnchanged {
-		changed := painter.syncSemantics(!hitStructuresUnchanged && structuresUnchanged)
+		accessibilityChanged = painter.syncSemantics(!hitStructuresUnchanged && structuresUnchanged, &frame.AccessibilityPatch)
 		painter.recordHitStructures()
-		if changed {
-			frame.Accessibility = painter.accessibility
-		}
 	}
 	// The frame is built; the platform will consume it before the next paint.
 	// Release capacities left behind by a previous, larger page so a one-off
 	// peak does not become the application's permanent footprint.
 	painter.trim()
+	// The platform can retain this slice until the next semantic change,
+	// so hand it the compacted snapshot, including an explicit empty one.
+	if accessibilityChanged {
+		frame.Accessibility = painter.accessibility
+	}
 	return frame, nil
 }
 
@@ -1534,14 +1623,21 @@ func (painter *painter) trim() {
 	painter.frame.Trim()
 	painter.canvas.Trim()
 	painter.focus.Trim()
-	framebuild.ReleaseTail(painter.hitScratch, &painter.tails.hitScratch)
 	framebuild.ReleaseTail(painter.publishedHits, &painter.tails.publishedHits)
 	framebuild.ReleaseTail(painter.accessibility, &painter.tails.accessibility)
-	painter.hitScratch = framebuild.TrimCapacity(painter.hitScratch)
+	painter.sources = framebuild.TrimCapacity(painter.sources)
+	hitCapacity := cap(painter.publishedHits)
 	painter.publishedHits = framebuild.TrimCapacity(painter.publishedHits)
-	painter.hitChanges.dirty = framebuild.TrimCapacity(painter.hitChanges.dirty)
 	painter.publishedReturns = framebuild.TrimCapacity(painter.publishedReturns)
-	painter.accessibility = framebuild.TrimCapacity(painter.accessibility)
+	if slots := cap(painter.publishedHits); slots < hitCapacity && cap(painter.accessibility) > slots {
+		// Labels and occluders consume hits but no nodes. Once the hit
+		// list shrinks, its capacity also bounds every possible projection.
+		nodes := make([]platform.AccessibilityNode, len(painter.accessibility), slots)
+		copy(nodes, painter.accessibility)
+		painter.accessibility = nodes
+	} else {
+		painter.accessibility = framebuild.TrimCapacity(painter.accessibility)
+	}
 	if painter.labelNamePeak > 4096 && len(painter.labelNames)*4 < painter.labelNamePeak {
 		painter.labelNames = nil
 		painter.labelNamePeak = 0
@@ -1634,12 +1730,46 @@ func (painter *painter) focusedTextField() (TextInputContext, gfx.TextPlacement,
 	context := TextInputContext{
 		ID: hit.ID, Bounds: hit.Bounds, Layer: hit.Layer, Terminal: hit.Role == gfx.RoleTerminal, TypeAhead: hit.TypeAhead && hit.Role != gfx.RoleTerminal,
 		Multiline: hit.Multiline, ReadOnly: hit.ReadOnly, Secure: hit.Secure,
-		NavigationKeys: hit.NavigationKeys,
-		TextBounds:     text.Bounds, FontSize: text.Size, FontWeight: text.Weight, Face: text.Face, TextColor: text.Color, Alignment: text.Alignment,
+		NavigationKeys: hit.NavigationKeys, SelectAllOnFocus: hit.SelectAllOnFocus, EnterRouting: hit.EnterRouting,
+		TextBounds: text.Bounds, FontSize: text.Size, FontWeight: text.Weight, Face: text.Face, TextColor: text.Color, Alignment: text.Alignment,
 		TextScroll:         text.Scroll,
 		HideNativeOverlays: hit.HideNativeOverlays,
 	}
 	return context, text.Placement, index
+}
+
+// enterTextFocus selects the whole value of a text field that asked for it
+// (HitOptions.SelectAllOnFocus) when the keyboard has just entered it, before
+// the paint that shows the field: a Tab, an initial focus, or a focus the
+// application moved. It reads the field from the hits of the last paint, which
+// declared it with its option; the press that enters a field is placed by
+// placeCaret, which selects there itself so that a drag or a Shift-click it
+// starts keeps the selection the user made.
+func (painter *painter) enterTextFocus() {
+	context, _, _ := painter.focusedTextField()
+	if context.ID == painter.enteredText && context.SelectAllOnFocus == painter.enteredSelectAll {
+		return
+	}
+	painter.enteredText, painter.enteredSelectAll = context.ID, context.SelectAllOnFocus
+	if context.ID.IsZero() || !context.SelectAllOnFocus || context.ReadOnly || painter.textInput == nil {
+		return
+	}
+	if painter.pointer.Pressed() == context.ID && (painter.pressModifiers != 0 || painter.pressClicks > 1) {
+		// The press that entered the field is the user's own selection: a
+		// Shift-click extends from the caret the field had before the keyboard
+		// left, and a multi-click takes a word or a line. placeCaret does that
+		// after this paint, and selecting the whole value here would replace the
+		// anchor it reads with 0.
+		return
+	}
+	input := painter.textInput(context)
+	if input == nil {
+		return
+	}
+	if input.Editor != nil {
+		input.State = TextStateOf(input.Editor)
+	}
+	applySelection(input, TextEvent{Kind: TextSetSelection, Selection: TextRange{Start: 0, End: utf8.RuneCountInString(input.State.Value)}})
 }
 
 func (painter *painter) menuCapturesKeys() bool {
@@ -1734,13 +1864,14 @@ func (painter *painter) syncTextInput() platform.TextInputUpdate {
 		cellWidth, _ = painter.canvas.MonoCellSize(fontSize, input.MonoFace)
 		baseline = painter.canvas.MonoBaseline(fontSize, input.MonoFace, bounds.Height)
 	}
+	snapshot := platformTextState(input.State).WithEditorIndex(nextEditor).WithoutRedraw()
 	pointerPlacement := placement != nil || context.HideNativeOverlays && !context.Terminal && !context.TypeAhead
 	if context.Terminal || context.TypeAhead || placement != nil {
 		// Terminal and self-placed inputs keep the fixed origin they had before
 		// alignment existed.
 		alignment = gfx.AlignLeft
 	} else {
-		alignment = resolveTextInputAlignment(alignment, input.State.Value, input.State.Selection.End)
+		alignment = snapshot.ResolveAlignment(alignment, input.State.Selection.End)
 	}
 	native := platform.TextInput{
 		Target: context.ID,
@@ -1750,6 +1881,7 @@ func (painter *painter) syncTextInput() platform.TextInputUpdate {
 		Alignment: alignment, Layer: painter.frame.PlatformLayer(context.Layer), Multiline: context.Multiline, Secure: context.Secure, Terminal: context.Terminal || context.TypeAhead,
 		AltSendsEscape: input.AltSendsEscape, KeyReleases: context.Terminal && input.KeyReleases, DisableIME: input.DisableIME, MonoFace: input.MonoFace, CellWidth: cellWidth, Baseline: baseline,
 		NavigationKeys:     input.NavigationKeys || context.NavigationKeys,
+		EnterRouting:       input.EnterRouting || context.EnterRouting,
 		CopyOverride:       input.CopyOverride,
 		CopyRectangular:    input.CopyRectangular,
 		CopyText:           painter.clipboardText,
@@ -1760,7 +1892,7 @@ func (painter *painter) syncTextInput() platform.TextInputUpdate {
 			Red: float64(tint.Red), Green: float64(tint.Green),
 			Blue: float64(tint.Blue), Alpha: float64(tint.Alpha),
 		},
-		State:   platformTextState(input.State).WithoutRedraw(),
+		State:   snapshot,
 		OnEvent: painter.onTextEvent,
 	}
 	if placement != nil {
@@ -1909,7 +2041,7 @@ func (painter *painter) applyTextEvent(event platform.TextEvent) (platform.TextS
 	}
 	painter.textEpoch++
 	painter.activeText.State = next
-	native := platformTextState(next)
+	native := platformTextState(next).WithEditorIndex(editor)
 	// What the platform mirrors back never carries the one-shot request.
 	painter.nativeText.State = native.WithoutRedraw()
 	painter.activeText.State.Redraw = false
@@ -1921,7 +2053,7 @@ func samePlatformTextInput(left, right platform.TextInput) bool {
 		left.FontSize == right.FontSize && left.Weight == right.Weight && left.Face == right.Face && left.FontGeneration == right.FontGeneration &&
 		left.Alignment == right.Alignment && left.Layer == right.Layer && left.Multiline == right.Multiline && left.Secure == right.Secure && left.Terminal == right.Terminal && left.MonoFace == right.MonoFace && left.CellWidth == right.CellWidth && left.Baseline == right.Baseline &&
 		left.AltSendsEscape == right.AltSendsEscape && left.KeyReleases == right.KeyReleases && left.DisableIME == right.DisableIME &&
-		left.NavigationKeys == right.NavigationKeys &&
+		left.NavigationKeys == right.NavigationKeys && left.EnterRouting == right.EnterRouting &&
 		left.CopyOverride == right.CopyOverride && left.CopyRectangular == right.CopyRectangular &&
 		left.HideNativeOverlays == right.HideNativeOverlays && left.PointerPlacement == right.PointerPlacement &&
 		left.Placed == right.Placed && left.CaretX == right.CaretX && left.CaretY == right.CaretY &&
@@ -2021,10 +2153,6 @@ func (painter *painter) structuresUnchanged() bool {
 	return true
 }
 
-// maxPatchedHits is the most changed controls the semantic mirror patches in
-// place; past it, rebuilding every entry is no dearer than finding them.
-const maxPatchedHits = 64
-
 // hitDiff is how one paint's hits differ from the published ones. Hits compare
 // whole: the semantic tree and the accessibility payload read every field. The
 // text-editor geometry lives beside the hits (Canvas.HitText) and feeds
@@ -2041,10 +2169,10 @@ type hitDiff struct {
 	// input region is built from (sameRegionHit): a label, value or description
 	// change keeps every region.
 	sameRegions bool
-	// patchable is set when the hits kept their identities and kinds and at
-	// most maxPatchedHits of them changed; dirty then names those controls.
-	patchable bool
-	dirty     []gfx.ID
+	// A stable projection keeps each accessible node's control and label
+	// indices valid. [first,end) covers every changed hit in that case.
+	patchable  bool
+	first, end int
 }
 
 // sameHit reports whether two hits are equal. Most hits of a repaint are the
@@ -2068,7 +2196,7 @@ func (painter *painter) diffHits() *hitDiff {
 		return diff
 	}
 	diff.known = true
-	diff.dirty = diff.dirty[:0]
+	diff.first, diff.end = 0, 0
 	current, published := painter.canvas.Hits(), painter.publishedHits
 	if len(current) != len(published) {
 		diff.same, diff.sameRegions, diff.patchable = false, false, false
@@ -2080,22 +2208,21 @@ func (painter *painter) diffHits() *hitDiff {
 		if sameHit(was, now) {
 			continue
 		}
+		if diff.same {
+			diff.first = index
+		}
+		diff.end = index + 1
 		diff.same = false
 		if diff.sameRegions && !sameRegionHit(was, now) {
 			diff.sameRegions = false
 		}
-		if diff.patchable {
-			diff.patchable = now.ID == was.ID && now.IsLabel == was.IsLabel &&
-				now.Presentational == was.Presentational && now.Block == was.Block && now.MovesWindow == was.MovesWindow &&
-				now.Backdrop == was.Backdrop
-			// A zero ID is tracked like any other: it marks every zero-ID node
-			// (headings, groups, live regions) for a rebuild, and matches nothing
-			// for an occluder or drag region, which has none.
-			if diff.patchable && !slices.Contains(diff.dirty, now.ID) {
-				diff.dirty = append(diff.dirty, now.ID)
-				diff.patchable = len(diff.dirty) <= maxPatchedHits
-			}
-		}
+		// A control entering the modal scope can displace a different one
+		// without changing the node count. A label gaining or losing words
+		// can change which of several labels supplies the accessible name.
+		diff.patchable = now.ID == was.ID && now.IsLabel == was.IsLabel &&
+			now.Scope == was.Scope && now.Presentational == was.Presentational &&
+			now.Block == was.Block && now.MovesWindow == was.MovesWindow &&
+			now.Backdrop == was.Backdrop && (!now.IsLabel || (now.Label == "") == (was.Label == ""))
 		if !diff.patchable {
 			// Only the regions are still in question, and they read a subset of
 			// each hit: compare just that for the rest of the list.
@@ -2111,10 +2238,15 @@ func (painter *painter) diffHits() *hitDiff {
 // recordHitStructures keeps the state that lets the next repaint skip the
 // region and semantic mirror when nothing that feeds them changed.
 func (painter *painter) recordHitStructures() {
-	painter.publishedHits = append(painter.publishedHits[:0], painter.canvas.Hits()...)
+	hits := painter.canvas.Hits()
+	if diff := &painter.hitChanges; diff.known && diff.patchable && len(hits) == len(painter.publishedHits) {
+		copy(painter.publishedHits[diff.first:diff.end], hits[diff.first:diff.end])
+	} else {
+		painter.publishedHits = append(painter.publishedHits[:0], hits...)
+	}
 	painter.hitChanges.known = true
 	painter.hitChanges.same, painter.hitChanges.sameRegions, painter.hitChanges.patchable = true, true, true
-	painter.hitChanges.dirty = painter.hitChanges.dirty[:0]
+	painter.hitChanges.first, painter.hitChanges.end = 0, 0
 	painter.publishedFocus = painter.focus.Focused()
 	painter.publishedTrap = painter.canvas.TrappedFocusScope()
 	painter.publishedInitial = painter.canvas.InitialFocus()
@@ -2131,146 +2263,105 @@ func (painter *painter) recordHitStructures() {
 	painter.hitsPublished = true
 }
 
-// syncSemantics mirrors the canvas hit list into the accessibility payload, entry
-// by entry, and reports whether any entry changed: the payload to publish.
-func (painter *painter) syncSemantics(incremental bool) (changed bool) {
-	// Blocks are occluders, not targets: they have no accessible meaning. Labels
-	// are no nodes either; their words name the control they label.
-	hits := painter.hitScratch[:0]
-	labelled := false
-	needsLabelMap := false
-	patchedLabel := false
-	lastAppended := -1
-	// A label declared before its control is held here until that control is
-	// appended. Forms paint a title label, then the field, so this is the common
-	// order; the map fallback is only for labels that never meet their control,
-	// a second label for the same control, or more pending labels than fit.
-	var pending [8]labelPair
-	pendingCount := 0
-	trap := painter.canvas.TrappedFocusScope()
-	canvasHits := painter.canvas.Hits()
-	// incremental is set when only the hit list changed: the focus, text state
-	// and view are the same, so a control whose hit and label are unchanged
-	// keeps its accessibility node. The paint's hit diff names the few ids
-	// whose entry may have moved; a structural change, a label-map fallback or
-	// too many dirty ids falls back to the full mirror below.
-	fast := false
-	var dirty []gfx.ID
-	if incremental {
-		diff := painter.diffHits()
-		fast, dirty = diff.patchable, diff.dirty
-	}
-	for index := range canvasHits {
-		hit := &canvasHits[index]
-		switch {
-		case hit.Block, hit.MovesWindow, hit.Presentational:
-		case hit.IsLabel:
-			labelled = true
-			switch {
-			case hit.ID.IsZero() || hit.Label == "":
-				// nameFromLabels ignores an anonymous label, and one without
-				// words, too: the control keeps its own name.
-			case len(hits) > 0 && lastAppended == index-1 && !patchedLabel && hits[len(hits)-1].ID == hit.ID:
-				// The label follows its control: patch the words in place.
-				hits[len(hits)-1].Label = hit.Label
-				patchedLabel = true
-			case len(hits) > 0 && lastAppended == index-1 && patchedLabel && hits[len(hits)-1].ID == hit.ID:
-				// A second label for one control: the first wins, as before.
-				needsLabelMap = true
-			case pendingCount == len(pending):
-				needsLabelMap = true
-			default:
-				known := false
-				for pendingIndex := 0; pendingIndex < pendingCount; pendingIndex++ {
-					if pending[pendingIndex].id == hit.ID {
-						known = true // keep the first label, as nameFromLabels does
-						break
-					}
-				}
-				if !known {
-					pending[pendingCount] = labelPair{id: hit.ID, words: hit.Label}
-					pendingCount++
-				}
-			}
-		case hit.Backdrop:
-			// A dismiss backdrop is not a control, and it must not be announced
-			// as a window-sized button.
-		case !trap.IsZero() && hit.Scope != trap:
-			// A modal makes the page behind it inert to assistive technology,
-			// as Base UI's aria-hidden does, rather than only to the pointer.
-		default:
-			current := *hit
-			for pendingIndex := 0; pendingIndex < pendingCount; pendingIndex++ {
-				if pending[pendingIndex].id == current.ID {
-					current.Label = pending[pendingIndex].words
-					pending[pendingIndex] = pending[pendingCount-1]
-					pendingCount--
-					break
-				}
-			}
-			hits = append(hits, current)
-			lastAppended = index
-			patchedLabel = false
-		}
-	}
-	if labelled && (needsLabelMap || pendingCount > 0) {
-		painter.nameFromLabels(hits)
-	}
-	painter.hitScratch = hits
+// semanticSource identifies the canvas hits that supply one accessible node.
+// A label of -1 means that the control supplies its own name. Indices keep no
+// strings, selection rectangles or callbacks from a previous page alive.
+type semanticSource struct {
+	control, label int
+}
 
-	if fast && labelled && (needsLabelMap || pendingCount > 0) {
-		fast = false
-	}
-	if fast && len(hits) != len(painter.accessibility) {
-		fast = false
-	}
-	if fast {
-		focused := painter.focus.Focused()
-		previous := painter.accessibility
-		for index := range hits {
-			dirtyHit := false
-			for _, id := range dirty {
-				if id == hits[index].ID {
-					dirtyHit = true
-					break
-				}
-			}
-			if !dirtyHit {
-				continue
-			}
-			node := painter.accessibilityNode(&hits[index], focused)
-			if index < len(previous) && previous[index] == node {
-				continue
-			}
-			painter.accessibility[index] = node
-			changed = true
-		}
-		return changed
-	}
-	// The accessible payload is compared entry by entry: a repaint that changes
-	// one label rewrites one node, not a thousand identical ones, and one that
-	// changes none publishes nothing.
-	focused := painter.focus.Focused()
-	previous := painter.accessibility
-	changed = len(hits) != len(previous)
-	if len(hits) < len(previous) {
-		clear(previous[len(hits):])
-	}
-	if cap(previous) >= len(hits) {
-		painter.accessibility = previous[:len(hits)]
+// syncSemantics reuses the projection while hit identities and membership
+// stay fixed. Focus, modal and text changes still refresh the full snapshot.
+func (painter *painter) syncSemantics(incremental bool, patch *platform.AccessibilityPatch) (changed bool) {
+	hits := painter.canvas.Hits()
+	first, end := 0, len(hits)
+	if incremental && painter.diffHits().patchable {
+		first, end = painter.hitChanges.first, painter.hitChanges.end
 	} else {
-		painter.accessibility = make([]platform.AccessibilityNode, len(hits))
-		copy(painter.accessibility, previous)
+		painter.indexSemantics(hits)
 	}
-	for index := range hits {
-		node := painter.accessibilityNode(&hits[index], focused)
-		if index < len(previous) && previous[index] == node {
+	previous := painter.accessibility
+	count := len(painter.sources)
+	changed = count != len(previous)
+	lo, hi := count, 0
+	if changed {
+		lo, hi = 0, count
+	}
+	if count < len(previous) {
+		clear(previous[count:])
+	}
+	if count > cap(previous) {
+		painter.accessibility = make([]platform.AccessibilityNode, count)
+		copy(painter.accessibility, previous)
+	} else {
+		painter.accessibility = previous[:count]
+	}
+	focused := painter.focus.Focused()
+	for i, source := range painter.sources {
+		if (source.control < first || source.control >= end) && (source.label < first || source.label >= end) {
 			continue
 		}
-		painter.accessibility[index] = node
+		node := painter.accessibilityNode(&hits[source.control], focused)
+		if source.label >= 0 {
+			node.Label = hits[source.label].Label
+		}
+		if i < len(previous) && previous[i] == node {
+			continue
+		}
+		painter.accessibility[i] = node
+		lo, hi = min(lo, i), max(hi, i+1)
 		changed = true
 	}
+	if changed {
+		painter.accessibilityVersion++
+		*patch = platform.AccessibilityPatch{Version: painter.accessibilityVersion, First: lo, End: hi}
+	}
 	return changed
+}
+
+// indexSemantics pairs adjacent labels and controls without a map. A
+// non-adjacent label or multiple labels use the first non-empty name in
+// declaration order, including a label on either side of the same control.
+func (painter *painter) indexSemantics(hits []gfx.Hit) {
+	sources := painter.sources[:0]
+	if cap(sources) == 0 {
+		sources = slices.Grow(sources, len(hits))
+	}
+	trap := painter.canvas.TrappedFocusScope()
+	needsMap := false
+	for i := range hits {
+		h := &hits[i]
+		switch {
+		case h.Block, h.MovesWindow, h.Presentational:
+		case h.IsLabel:
+			if h.ID.IsZero() || h.Label == "" {
+				continue
+			}
+			if len(sources) > 0 && sources[len(sources)-1].control == i-1 && hits[i-1].ID == h.ID {
+				last := &sources[len(sources)-1]
+				if last.label < 0 {
+					last.label = i
+				}
+			} else if i+1 == len(hits) || hits[i+1].ID != h.ID || hits[i+1].IsLabel {
+				needsMap = true
+			}
+		case h.Backdrop, !trap.IsZero() && h.Scope != trap:
+		default:
+			source := semanticSource{control: i, label: -1}
+			if i > 0 {
+				if before := &hits[i-1]; before.IsLabel && before.ID == h.ID && !before.ID.IsZero() && before.Label != "" {
+					source.label = i - 1
+				}
+			}
+			sources = append(sources, source)
+		}
+	}
+	painter.sources = sources
+	if needsMap {
+		painter.nameFromLabels(hits)
+	} else if len(painter.labelNames) != 0 {
+		clear(painter.labelNames)
+	}
 }
 
 // accessibilityNode is the payload entry for one hit.
@@ -2327,42 +2418,27 @@ func (painter *painter) accessibilityNode(hit *gfx.Hit, focused gfx.ID) platform
 	return node
 }
 
-// labelPair is a label hit waiting for the control it names.
-type labelPair struct {
-	id    gfx.ID
-	words string
-}
-
-// nameFromLabels gives each control that has a label hit the words of the first
-// one as its accessible name, as `<label for>` names an input. A label without
-// words names nothing: the control keeps its own name, as an empty label falls
-// through in HTML. It builds the label map once per paint instead of scanning
-// every hit for every control: a page with many labelled fields used to cost
-// O(controls*hits), which made a 4,000-field page take tens of milliseconds
-// per repaint.
-func (painter *painter) nameFromLabels(controls []gfx.Hit) {
-	all := painter.canvas.Hits()
+// nameFromLabels resolves non-adjacent labels in linear time.
+func (painter *painter) nameFromLabels(hits []gfx.Hit) {
 	if painter.labelNames == nil {
-		painter.labelNames = make(map[gfx.ID]string, 8)
+		painter.labelNames = make(map[gfx.ID]int, 8)
 	}
 	clear(painter.labelNames)
-	for index := range all {
-		label := &all[index]
+	for i := range hits {
+		label := &hits[i]
 		if !label.IsLabel || label.ID.IsZero() || label.Label == "" {
 			continue
 		}
 		if _, exists := painter.labelNames[label.ID]; !exists {
-			painter.labelNames[label.ID] = label.Label
+			painter.labelNames[label.ID] = i
 		}
 	}
-	for index := range controls {
-		if label, ok := painter.labelNames[controls[index].ID]; ok {
-			controls[index].Label = label
+	for i, source := range painter.sources {
+		if label, ok := painter.labelNames[hits[source.control].ID]; ok {
+			painter.sources[i].label = label
 		}
 	}
-	if len(painter.labelNames) > painter.labelNamePeak {
-		painter.labelNamePeak = len(painter.labelNames)
-	}
+	painter.labelNamePeak = max(painter.labelNamePeak, len(painter.labelNames))
 }
 
 func semanticRole(role gfx.Role) semantic.Role {

@@ -300,6 +300,7 @@ const (
 	pkAlertDialog
 	pkTextSelection
 	pkEach
+	pkLinks
 	pkKinds
 )
 
@@ -492,6 +493,7 @@ type Page struct {
 	dragRoutes          map[dragRouteKey]*dragRoute
 	dragPeak            int
 	contexts            []contextTarget  // the ContextMenus of the last paint, which Shift+F10 opens
+	editMenusFn         func(*Page)      // installed by the first field with an edit menu, including memoized fields
 	editFocus           gfx.ID           // the field whose edit menu item was chosen, which takes the keyboard in the next paint
 	combos              []*ComboState    // the Comboboxes of the last paint
 	trees               []*TreeState     // the Trees of the last paint
@@ -1284,7 +1286,16 @@ func (p *Page) paintOnce(Surface *gfx.Canvas, bounds Rect, View func()) {
 	p.finishTreeOptions()
 	p.finishPickerOptions()
 	p.finishSelectOptions()
-	p.declareEditMenus()
+	// Selection areas also return focus, even on pages without editors.
+	if !p.editFocus.IsZero() {
+		if Surface != nil {
+			Surface.RequestFocusOnce(p.editFocus)
+		}
+		p.editFocus = gfx.ID{}
+	}
+	if p.editMenusFn != nil && len(p.fields) != 0 {
+		p.editMenusFn(p)
+	}
 	p.memoRoots.finish(p)
 	p.finishShortcuts()
 	p.declaring = false
@@ -1702,6 +1713,45 @@ func (p *Page) Wheel(event gfx.ScrollEvent) gfx.EventResult {
 // the handler that is already routing it.
 func (p *Page) RouteWheel(event gfx.ScrollEvent) gfx.EventResult {
 	p.inputs++
+	return p.routeWheel(event)
+}
+
+// RouteOverlayWheel routes a wheel that an open overlay owns: an open Select, an
+// open Menu or Combobox list the wheel is over, or an open Popover, Dialog,
+// AlertDialog or Drawer under the pointer. A panel gives the wheel to the scroll
+// areas inside it and keeps an event none of them can use from reaching what
+// lies beneath it. The result reports whether an overlay consumed the event;
+// beside every overlay, and over a ScrollAt area inside one, it returns false so
+// the host still receives that event.
+//
+// A host whose own OnScroll handles wheel input before the page calls this first,
+// then its own handlers, then RouteWheel. Overlays therefore stay above every
+// host handler without the host tracking their panels or bounds.
+func (p *Page) RouteOverlayWheel(event gfx.ScrollEvent) (gfx.EventResult, bool) {
+	if !p.overlayOwnsWheel(event) {
+		return gfx.EventResult{}, false
+	}
+	p.inputs++
+	result := p.routeWheel(event)
+	return result, result.Handled || result.Repaint
+}
+
+// overlayOwnsWheel reports whether an open overlay owns the wheel event. It
+// inspects the overlays without moving any of them, so RouteOverlayWheel can
+// route the event once through routeWheel.
+func (p *Page) overlayOwnsWheel(event gfx.ScrollEvent) bool {
+	for _, state := range p.selects {
+		if state.Open {
+			return true
+		}
+	}
+	if f := p.View.Frame; f != nil && f.wheelPanel(event.X, event.Y) >= 0 {
+		return true
+	}
+	return p.menuAtWheel(event) != nil || p.comboAtWheel(event) != nil
+}
+
+func (p *Page) routeWheel(event gfx.ScrollEvent) gfx.EventResult {
 	if h := p.controlOf(event.Target); h != nil && h.Scroll != nil {
 		if result := h.Scroll(event); result.Handled {
 			return result

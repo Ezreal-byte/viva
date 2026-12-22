@@ -73,6 +73,41 @@ func TestIdlePainterSchedulesNoFrames(t *testing.T) {
 	}
 }
 
+func TestRepaintsDuringPaintScheduleOneFrameAfterwards(t *testing.T) {
+	var p *painter
+	var painting bool
+	var requests []frametrace.Reason
+	config := Config{Width: 120, Height: 60}
+	config.Paint = func(*gfx.Canvas, gfx.Size) {
+		if p == nil { // initial paint
+			return
+		}
+		if painting {
+			t.Fatal("nested repaint entered the paint callback")
+		}
+		painting = true
+		for _, reason := range []frametrace.Reason{frametrace.Focus, frametrace.Resize} {
+			if _, err := p.repaint(reason); err != nil {
+				t.Fatal(err)
+			}
+		}
+		painting = false
+	}
+	p = newTestPainter(t, &gfx.Canvas{}, config)
+	p.scheduleFrame = func(delay time.Duration, reason frametrace.Reason) {
+		if painting {
+			t.Fatal("scheduled a wake while the modal loop could still consume it")
+		}
+		requests = append(requests, reason)
+	}
+	if _, err := p.repaint(frametrace.Invalidate); err != nil {
+		t.Fatal(err)
+	}
+	if len(requests) != 1 || requests[0] != frametrace.Focus|frametrace.Resize {
+		t.Fatalf("frame requests = %v, want one for focus and resize", requests)
+	}
+}
+
 func TestClickSchedulesFramesUntilTransitionSettles(t *testing.T) {
 	harness := newMotionHarness(t)
 	duration := harness.theme.Transition.Duration
@@ -156,7 +191,7 @@ func TestReducedMotionPaintsDestinationWithoutFrames(t *testing.T) {
 func TestFrameTimerCoalescesRequestsIntoOneWake(t *testing.T) {
 	var wakes atomic.Int32
 	woken := make(chan struct{}, 8)
-	frames := newFrameTimer(func() {
+	frames := newFrameTimer(func(frametrace.Reason) {
 		wakes.Add(1)
 		woken <- struct{}{}
 	})
@@ -185,7 +220,7 @@ func TestFrameTimerCoalescesRequestsIntoOneWake(t *testing.T) {
 
 func TestFrameTimerStopCancelsPendingWake(t *testing.T) {
 	var wakes atomic.Int32
-	frames := newFrameTimer(func() { wakes.Add(1) })
+	frames := newFrameTimer(func(frametrace.Reason) { wakes.Add(1) })
 	frames.request(0, frametrace.Animation)
 	frames.stop()
 	frames.request(0, frametrace.Animation)
@@ -198,7 +233,7 @@ func TestFrameTimerStopCancelsPendingWake(t *testing.T) {
 func TestFrameLoopRunsThroughRealTimerAndSettles(t *testing.T) {
 	harness := newMotionHarness(t)
 	woken := make(chan struct{}, 1)
-	frames := newFrameTimer(func() { woken <- struct{}{} })
+	frames := newFrameTimer(func(frametrace.Reason) { woken <- struct{}{} })
 	defer frames.stop()
 	harness.painter.scheduleFrame = frames.request
 	started := time.Now()
@@ -296,7 +331,7 @@ func TestPainterSchedulesADelayedFrameWithItsDelay(t *testing.T) {
 
 func TestFrameTimerWaitsForTheRequestedDelay(t *testing.T) {
 	woken := make(chan struct{}, 8)
-	frames := newFrameTimer(func() { woken <- struct{}{} })
+	frames := newFrameTimer(func(frametrace.Reason) { woken <- struct{}{} })
 	defer frames.stop()
 
 	const delay = 60 * time.Millisecond
@@ -311,7 +346,7 @@ func TestFrameTimerWaitsForTheRequestedDelay(t *testing.T) {
 // An animation that begins while a slow tick is pending is not held back by it.
 func TestFrameTimerBringsAPendingWakeForward(t *testing.T) {
 	woken := make(chan struct{}, 8)
-	frames := newFrameTimer(func() { woken <- struct{}{} })
+	frames := newFrameTimer(func(frametrace.Reason) { woken <- struct{}{} })
 	defer frames.stop()
 
 	start := time.Now()

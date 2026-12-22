@@ -660,6 +660,22 @@ type HitOptions struct {
 	// Honored by the macOS text system and app.Driver; the other platform
 	// backends do not consult it yet.
 	NavigationKeys bool
+	// SelectAllOnFocus marks a text field whose whole value the runtime selects
+	// when the keyboard enters it: the press that enters it, a Tab, or an initial
+	// focus. The selection is made before the frame that shows the field, and the
+	// press that entered it leaves it there rather than placing its caret; a drag
+	// or a Shift-click from that press is the user's own. Presses in the field
+	// after it takes the keyboard, double clicks, input-method composition and
+	// editing are the field's as usual. See ui.SelectAllOnFocus.
+	SelectAllOnFocus bool
+	// EnterRouting asks Return to reach the application as a raw gfx.KeyEvent
+	// while the field is focused, instead of inserting a line break: a
+	// completion popup open over the field takes it to choose a candidate.
+	// The field stays multi-line, so its layout, painting, paste folding and
+	// accessibility are unchanged, and an input method still owns Return
+	// while it composes.
+	// Shift+Enter remains a line break.
+	EnterRouting bool
 	// TypeAhead makes a focused hit that is not a text field take typed text,
 	// for type-to-search in a list, tree or table and for single-letter
 	// commands. While it has focus the keyboard is raw as it is for a
@@ -687,7 +703,7 @@ func (options HitOptions) IsZero() bool {
 		options.Live == 0 && options.Range == (ValueRange{}) && !options.SkipFocus && !options.SkipTab && !options.Backdrop && !options.PassSecondary &&
 		!options.PassPrimary && !options.label && !options.Presentational && !options.Autofocus &&
 		options.TextBounds == (Rect{}) && options.TextSize == 0 && options.TextWeight == 0 && options.TextFace == 0 && options.TextColor == (Color{}) && options.TextAlignment == 0 &&
-		options.TextScroll == 0 && !options.HideNativeOverlays && !options.NavigationKeys && !options.TypeAhead && !options.TakesEdge && options.Placement == nil
+		options.TextScroll == 0 && !options.HideNativeOverlays && !options.NavigationKeys && !options.EnterRouting && !options.SelectAllOnFocus && !options.TypeAhead && !options.TakesEdge && options.Placement == nil
 }
 
 // TextPlacement is what a text field that lays its own rows out tells the
@@ -808,6 +824,10 @@ type Hit struct {
 	HideNativeOverlays bool
 	// NavigationKeys is HitOptions.NavigationKeys.
 	NavigationKeys bool
+	// SelectAllOnFocus is HitOptions.SelectAllOnFocus.
+	SelectAllOnFocus bool
+	// EnterRouting is HitOptions.EnterRouting.
+	EnterRouting bool
 	// TypeAhead is HitOptions.TypeAhead.
 	TypeAhead bool
 	// Text is 1 + the index of this hit's text geometry in Canvas.hitTexts,
@@ -901,6 +921,7 @@ type Canvas struct {
 	measurer        func(value string, size, weight float32) float32
 	cellMeasurer    func(size float32, face MonoFace) (width, height float32)
 	engine          TextEngine
+	engineID        *byte           // lazy installation identity for embedded canvases
 	aware           FontFamilyAware // engine, when it follows a family; nil otherwise
 	monoCells       MonoCellEngine  // engine, when it measures fixed-pitch cells; nil otherwise
 	// spans is what an engine writes a selection into. The engine is an interface, so
@@ -913,7 +934,7 @@ type Canvas struct {
 	cellCache cellGlyphCache
 	// fits remembers the lines FitLine cut; a different measurement empties it.
 	fits    []fitEntry
-	widths  textWidths // what the text engine measured (text_widths.go)
+	widths  *textWidths // allocated on the first engine measurement (text_widths.go)
 	hovered ID
 	// hoveredRole is the role of the hovered hit, when the runtime recorded one.
 	// Components that draw content inside a menu use it to tell their own rows
@@ -1167,7 +1188,7 @@ func (canvas *Canvas) TextWidthWeight(value string, size, weight float32) float3
 		}
 	}
 	if canvas.engine != nil {
-		if width := canvas.cachedWidth(value, size, weight); width > 0 {
+		if width := canvas.cachedWidth(textWidthKey{value: value, size: size, weight: weight}); width > 0 {
 			return width
 		}
 	}
@@ -1186,8 +1207,8 @@ func (canvas *Canvas) TextWidthStyle(value string, style TextStyle) float32 {
 		return canvas.monoWidth(value, style)
 	}
 	if style.Face != 0 && canvas.measurer == nil {
-		if engine, ok := canvas.engine.(FaceTextEngine); ok {
-			return engine.WidthFace(value, style)
+		if _, ok := canvas.engine.(FaceTextEngine); ok {
+			return canvas.cachedWidth(textWidthKey{value: value, size: style.Size, weight: style.Weight, face: style.Face, italic: style.Italic})
 		}
 	}
 	if !style.Italic || value == "" {
@@ -1196,8 +1217,8 @@ func (canvas *Canvas) TextWidthStyle(value string, style TextStyle) float32 {
 	if canvas.measurer != nil {
 		return canvas.TextWidthWeight(value, style.Size, style.Weight)
 	}
-	if engine, ok := canvas.engine.(StyledTextEngine); ok {
-		if width := engine.WidthStyle(value, style.Size, style.Weight, true); width > 0 {
+	if _, ok := canvas.engine.(StyledTextEngine); ok {
+		if width := canvas.cachedWidth(textWidthKey{value: value, size: style.Size, weight: style.Weight, italic: true}); width > 0 {
 			return width
 		}
 	}
@@ -2118,6 +2139,8 @@ func (canvas *Canvas) HitWithOptions(id ID, bounds Rect, label string, options H
 		TakesEdge:          options.TakesEdge,
 		HideNativeOverlays: options.HideNativeOverlays,
 		NavigationKeys:     options.NavigationKeys,
+		SelectAllOnFocus:   options.SelectAllOnFocus,
+		EnterRouting:       options.EnterRouting,
 		TypeAhead:          options.TypeAhead,
 		Text:               text,
 	}

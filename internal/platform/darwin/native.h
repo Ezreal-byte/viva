@@ -110,6 +110,9 @@ typedef struct {
     int disable_ime;
     // Navigation keys (Up, Down, PageUp, PageDown) reach the application raw.
     int navigation_keys;
+    // Return reaches the application raw while the field stays multi-line: a
+    // completion popup open over it takes Return to choose a candidate.
+    int enter_routing;
     // The field lays its rows out itself: the pointer places its caret, row
     // movement keys reach the application raw, and input-method windows go to
     // the caret rectangle (top-left origin, like x and y).
@@ -345,6 +348,7 @@ typedef struct {
     double clear_green;
     double clear_blue;
     double clear_alpha;
+    int dynamic_transparency;
     const unsigned char *shader_library;
     size_t shader_library_length;
     const viva_rectangle *rectangles;
@@ -544,10 +548,11 @@ int viva_plan_label_reuse(
 int viva_view_update_accessibility(
     void *view,
     const viva_accessibility_node *nodes,
-    size_t count
+    size_t count, size_t first, size_t total, uint64_t version
 );
 void viva_view_render(void *view);
 void viva_view_render_sync(void *view);
+void viva_view_set_clear_composition(void *view, double red, double green, double blue, double alpha);
 /* The CPU renderer's window: the Go side paints the canvas, width by height
  * device pixels of premultiplied BGRA, and the view shows it through a few
  * IOSurfaces it sets as its layer's contents in turn. VIVA_CPU_SURFACES is how
@@ -672,6 +677,10 @@ int viva_text_input_caret_should_blink(
 // system instead of the application. A composing input method owns Enter and
 // Escape; a single-line field keeps Tab's application routing.
 int viva_text_input_should_interpret_key(int enabled, int multiline, int composing, int key);
+// viva_text_input_should_interpret_key_ex adds the Enter-routing policy: a field
+// that asked for it sends Return to the application as a raw key event while it
+// stays multi-line and nothing is composing.
+int viva_text_input_should_interpret_key_ex(int enabled, int multiline, int composing, int enter_routing, int key);
 // viva_text_input_row_key_is_raw says whether a key typed into a field that lays
 // its rows out itself goes to the application as a raw key event (1) rather than
 // to the text system, which knows one line: the keys that move between rows, and
@@ -708,6 +717,11 @@ int viva_measure_text(
 // viva_text_set_family names the family viva_text_line_create shapes in, or "" (or
 // NULL) for the system font. It copies the name; call it before any line is shaped.
 void viva_text_set_family(const char *family);
+// viva_text_set_language names the language the text is written in as a BCP 47 tag,
+// or "" for the system's own. CoreText draws the characters the face lacks with the
+// default cascade list for that language, so a Traditional Chinese label gets the
+// Traditional Chinese fallback faces. It returns whether the language changed.
+int viva_text_set_language(const char *language);
 // viva_text_set_interface_weights names the OS/2 weights the interface's main and bold
 // text are drawn at (0 for the platform's own); it returns whether either changed.
 int viva_text_set_interface_weights(int main, int bold);

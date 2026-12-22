@@ -564,7 +564,7 @@ func (p *painter) syncTextInput() {
 	}
 	context := TextInputContext{
 		ID: field.ID, Bounds: field.Bounds, Layer: field.Layer, Multiline: field.Multiline,
-		ReadOnly: field.ReadOnly, Secure: field.Secure, NavigationKeys: field.NavigationKeys,
+		ReadOnly: field.ReadOnly, Secure: field.Secure, NavigationKeys: field.NavigationKeys, EnterRouting: field.EnterRouting,
 		Terminal: field.Role == gfx.RoleTerminal, TypeAhead: field.TypeAhead && field.Role != gfx.RoleTerminal,
 		TextBounds: text.Bounds, FontSize: text.Size, FontWeight: text.Weight, Face: text.Face, TextColor: text.Color, Alignment: text.Alignment,
 		HideNativeOverlays: field.HideNativeOverlays,
@@ -589,6 +589,7 @@ func (p *painter) syncTextInput() {
 	p.textInput.PointerPlacement = field.HideNativeOverlays && !p.textInput.Terminal
 	p.textInput.Secure = field.Secure
 	p.textInput.NavigationKeys = input.NavigationKeys || context.NavigationKeys
+	p.textInput.EnterRouting = input.EnterRouting || context.EnterRouting
 	p.textInput.HideNativeOverlays = input.HideNativeOverlays || field.HideNativeOverlays
 	if p.textInput.Width == 0 && p.textInput.Height == 0 {
 		bounds := text.Bounds
@@ -793,6 +794,7 @@ func (p *painter) pointerStep(event gfx.PointerEvent) (result gfx.EventResult, f
 		p.focus.PointerDown(event.X, event.Y, p.pointer.Hovered())
 	}
 	event.Target, event.Captured = p.pointer.Delivery(event.Kind)
+	event.OnSurface = p.onSurface
 	if p.config.OnPointer != nil {
 		result = p.config.OnPointer(event)
 	}
