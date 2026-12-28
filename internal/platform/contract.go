@@ -78,9 +78,9 @@ type Config struct {
 	// its system border, which composites against what is behind the window;
 	// Windows 10 draws a one-device-pixel border and macOS a one-point border
 	// just inside the content edge. A color that matches the window's own edge
-	// makes either border continuous. Nil uses ClearColor. A non-opaque color
-	// leaves the Windows system border and draws no inner border. Adapters
-	// without a border ignore it.
+	// makes either border continuous. Nil uses ClearColor on Windows and draws
+	// no border on macOS. A non-opaque color leaves the Windows system border
+	// and draws no inner border. Adapters without a border ignore it.
 	WindowBorderColor func() Color
 	WindowMaterials
 	Rectangles    []render.Rectangle
@@ -1274,10 +1274,11 @@ type TextInput struct {
 	// DisableIME keeps the host's input method off the window while this input
 	// is focused, the way a remote-desktop client does: the keys the method
 	// would take, and the hotkeys that switch it, belong to the machine on the
-	// other side of the surface, which runs its own input method. Text events
-	// still arrive if a method commits anyway, so a paste keeps working.
-	// Implemented on macOS and Windows; Linux still offers its keys to the
-	// input method.
+	// other side of the surface, which runs its own input method. The runtime
+	// also sets it while a Secure field is masked, so keys reach a password
+	// as the keyboard layout types them. Text events still arrive if a method
+	// commits anyway, so a paste keeps working. Implemented on macOS, Windows
+	// and Linux.
 	DisableIME bool
 	// NavigationKeys asks Up, Down, PageUp and PageDown to reach the
 	// application as raw key events while the field is focused, while

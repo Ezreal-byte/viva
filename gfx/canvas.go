@@ -7,6 +7,7 @@ package gfx
 import (
 	"math"
 
+	"github.com/vivaui/viva/internal/pixelgrid"
 	"github.com/vivaui/viva/internal/textmetrics"
 )
 
@@ -567,8 +568,9 @@ type HitOptions struct {
 	// appearance is the recipe's; this is its semantic state.
 	Invalid bool
 	// Secure marks a password field. Its Value is always dropped so no
-	// accessibility, mirroring, or reload path can expose it, and the runtime
-	// masks what the platform text service draws.
+	// accessibility, mirroring, or reload path can expose it, the runtime
+	// masks what the platform text service draws, and the platform keeps the
+	// host's input method off the field while it is focused.
 	Secure bool
 	// Description is a longer explanation than Hint, announced after the name
 	// (aria-description).
@@ -1314,6 +1316,7 @@ func (canvas *Canvas) trim(floor int) {
 	// A list cut short by Reset keeps what it held in its array: a picture no
 	// longer drawn, the labels of hits that are gone. Clear what this paint did
 	// not reach of what an earlier one did.
+	releaseTail(canvas.triangles, &canvas.tails.triangles)
 	releaseTail(canvas.images, &canvas.tails.images)
 	releaseTail(canvas.texts, &canvas.tails.texts)
 	releaseTail(canvas.hits, &canvas.tails.hits)
@@ -1665,7 +1668,7 @@ func SnapEdge(value, scale float32) float32 {
 	if scale <= 0 {
 		return value
 	}
-	return float32(math.Floor(float64(value)*float64(scale)+0.5)) / scale
+	return float32(pixelgrid.Edge(value, scale)) / scale
 }
 
 // SnapBorderWidth turns a logical-pixel thickness into whole device pixels at

@@ -551,15 +551,11 @@ func (painter *painter) pointerAtInside() bool {
 // updateHover resolves the pointer against the current routing regions. Press
 // capture and application pointer events are independent of this lookup.
 func (painter *painter) updateHover(inside, secondaryPress bool) bool {
-	var hit input.Region
-	var onSurface bool
+	var hit input.PointerHit
 	if inside {
-		hit, _, onSurface = painter.focus.Router().PointerAt(painter.pointerAt.X, painter.pointerAt.Y, secondaryPress)
+		hit = painter.focus.Router().PointerAt(painter.pointerAt.X, painter.pointerAt.Y, secondaryPress)
 	}
-	var disabled gfx.ID
-	if inside {
-		disabled = painter.focus.Router().DisabledAt(painter.pointerAt.X, painter.pointerAt.Y)
-	}
+	onSurface, disabled := hit.OnSurface, hit.HoveredDisabled
 	changed := painter.pointer.Hovered() != hit.Target || painter.pointer.HoveredRole() != hit.Role || painter.onSurface != onSurface ||
 		painter.pointer.HoveredDisabled() != disabled
 	painter.pointer.SetHovered(hit.Target)
@@ -1970,13 +1966,16 @@ func (painter *painter) syncTextInput() platform.TextInputUpdate {
 	} else {
 		alignment = snapshot.ResolveAlignment(alignment, input.State.Selection.End)
 	}
+	// A masked field keeps the host's input method off it, as a password
+	// is typed as the layout's keys rather than composed by that method.
+	// Revealing the field clears Secure and hands the method back.
 	native := platform.TextInput{
 		Target: context.ID,
 		X:      bounds.X, Y: bounds.Y,
 		Width: bounds.Width, Height: bounds.Height,
 		FontSize: fontSize, Weight: weight, Face: face, FontGeneration: painter.canvas.FontGeneration(),
 		Alignment: alignment, Layer: painter.frame.PlatformLayer(context.Layer), Multiline: context.Multiline, Secure: context.Secure, Terminal: context.Terminal || context.TypeAhead,
-		AltSendsEscape: input.AltSendsEscape, KeyReleases: context.Terminal && input.KeyReleases, DisableIME: input.DisableIME, MonoFace: input.MonoFace, CellWidth: cellWidth, Baseline: baseline,
+		AltSendsEscape: input.AltSendsEscape, KeyReleases: context.Terminal && input.KeyReleases, DisableIME: input.DisableIME || context.Secure, MonoFace: input.MonoFace, CellWidth: cellWidth, Baseline: baseline,
 		NavigationKeys:     input.NavigationKeys || context.NavigationKeys,
 		EnterRouting:       input.EnterRouting || context.EnterRouting,
 		CopyOverride:       input.CopyOverride,

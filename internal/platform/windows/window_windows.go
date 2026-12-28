@@ -362,6 +362,11 @@ func (application *windowsApplication) OpenWindow(config platform.Config) (platf
 	if err := state.initializeText(); err != nil {
 		return nil, err
 	}
+	// The live window owns its current frame. Do not pin the launch
+	// snapshot through the callbacks' configuration after a page switch.
+	state.config.Rectangles, state.config.TextLabels = nil, nil
+	state.config.Accessibility, state.config.NativeViews = nil, nil
+	state.config.TextInput = nil
 	title, err := syscall.UTF16PtrFromString(config.Title)
 	if err != nil {
 		state.closeText()
@@ -675,7 +680,7 @@ func windowProc(window, kind, first, second uintptr) (result uintptr) {
 		}
 		return 0
 	case wmErase:
-		return 1
+		return state.eraseBackground(first)
 	case wmApplyCursor:
 		if cursor := state.cursor.Load(); cursor != 0 {
 			setCursorNative.Call(cursor)
