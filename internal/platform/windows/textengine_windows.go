@@ -3,6 +3,7 @@ package windows
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -102,6 +103,10 @@ type textEngine struct {
 	// family is the family the interface's text is shaped in, "" for Segoe UI,
 	// the interface font Windows ships. Guarded by mu; a change forgets the cache.
 	family string
+	// fallbacks are explicit proportional fallback families searched before the
+	// system fallback. Guarded by mu.
+	fallbacks   []string
+	fallbackRev uint32
 	// generation moves whenever a line shapes differently from before (gfx.FontFamilyAware).
 	generation atomic.Uint32
 
@@ -125,6 +130,7 @@ func theTextEngine() (*textEngine, error) {
 }
 
 var _ gfx.FontFamilyAware = (*textEngine)(nil)
+var _ gfx.FontFallbackAware = (*textEngine)(nil)
 var _ gfx.TextLanguageAware = (*textEngine)(nil)
 var _ gfx.FontWeightAware = (*textEngine)(nil)
 var _ gfx.MonoWeightAware = (*textEngine)(nil)
@@ -215,6 +221,31 @@ func (engine *textEngine) SetFontFamily(family string) {
 		return
 	}
 	engine.family = family
+	engine.cache.Clear()
+	if engine.italicCache != nil {
+		engine.italicCache.Clear()
+	}
+	engine.generation.Add(1)
+}
+
+// SetFontFallbacks implements gfx.FontFallbackAware: explicit fallback families
+// searched after the interface family and before the system fallback chain.
+func (engine *textEngine) SetFontFallbacks(families ...string) {
+	clean := make([]string, 0, len(families))
+	for _, raw := range families {
+		name := strings.TrimSpace(raw)
+		if name == "" || slices.Contains(clean, name) {
+			continue
+		}
+		clean = append(clean, name)
+	}
+	engine.mu.Lock()
+	defer engine.mu.Unlock()
+	if slices.Equal(clean, engine.fallbacks) {
+		return
+	}
+	engine.fallbacks = clean
+	engine.fallbackRev++
 	engine.cache.Clear()
 	if engine.italicCache != nil {
 		engine.italicCache.Clear()
@@ -418,10 +449,10 @@ func (engine *textEngine) shapeFace(value string, size, weight float32, italic b
 	}
 	defer release(&format)
 	fallback := engine.fallback
-	if len(gfx.FontFallbacks(face)) > 0 {
+	if len(gfx.FontFallbacks(face)) > 0 || len(engine.fallbacks) > 0 {
 		stack := &engine.fittedGrid
 		stack.engine, stack.services = engine, &engine.services
-		if selected := stack.fontFallback(gfx.MonoFace(face)); selected != 0 {
+		if selected := stack.fontFallbackWith(gfx.MonoFace(face), engine.fallbacks, engine.fallbackRev); selected != 0 {
 			fallback = selected
 		}
 	}

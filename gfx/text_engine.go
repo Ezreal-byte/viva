@@ -201,6 +201,19 @@ type FontFamilyAware interface {
 	FontGeneration() uint32
 }
 
+// FontFallbackAware is an optional FontFamilyAware capability: an engine whose
+// proportional interface text can consult explicit fallback families (such as a
+// bundled emoji font registered with FontRegistrar.RegisterFont) before the
+// platform's own system fallbacks.
+type FontFallbackAware interface {
+	// SetFontFallbacks replaces the explicit fallback families searched after the
+	// interface family (and after any per-face FontStack fallbacks) and before the
+	// platform's own fallback chain. Passing no families restores the platform
+	// default. What was shaped with different fallbacks is forgotten and
+	// FontGeneration moves.
+	SetFontFallbacks(families ...string)
+}
+
 // TextLanguageAware is an optional FontFamilyAware capability: an engine whose text
 // language the application can name while it runs. The language steers the platform's
 // font fallback — a Traditional Chinese label draws its Han characters in the system's

@@ -70,6 +70,7 @@ func newTextEngine() *TextEngine {
 func SharedTextEngine() *TextEngine { return sharedTextEngine() }
 
 var _ gfx.FontFamilyAware = (*TextEngine)(nil)
+var _ gfx.FontFallbackAware = (*TextEngine)(nil)
 var _ gfx.TextLanguageAware = (*TextEngine)(nil)
 var _ gfx.FontWeightAware = (*TextEngine)(nil)
 var _ gfx.MonoWeightAware = (*TextEngine)(nil)
@@ -99,7 +100,39 @@ func (engine *TextEngine) SetFontFamily(family string) {
 	engine.generation.Add(1)
 }
 
-// SetTextLanguage implements gfx.TextLanguageAware: the language the text is
+// SetFontFallbacks implements gfx.FontFallbackAware: explicit fallback families
+// prepended before CoreText's language/system cascade list.
+func (engine *TextEngine) SetFontFallbacks(families ...string) {
+	engine.mutex.Lock()
+	defer engine.mutex.Unlock()
+	var cNames []*C.char
+	for _, raw := range families {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			continue
+		}
+		cNames = append(cNames, C.CString(name))
+	}
+	defer func() {
+		for _, p := range cNames {
+			C.free(unsafe.Pointer(p))
+		}
+	}()
+	var ptr **C.char
+	if len(cNames) > 0 {
+		ptr = &cNames[0]
+	}
+	if C.viva_text_set_interface_fallbacks(ptr, C.int(len(cNames))) == 0 {
+		return
+	}
+	C.viva_language_forget()
+	engine.cache.Clear()
+	if engine.italicCache != nil {
+		engine.italicCache.Clear()
+	}
+	engine.generation.Add(1)
+}
+
 // written in, as a BCP 47 tag, or "" for the system's own. The name is told to C,
 // which builds the fallback cascade for that language, and everything shaped in
 // another language is forgotten.

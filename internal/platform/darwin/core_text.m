@@ -892,6 +892,10 @@ CTFontRef viva_face_font_style(CGFloat size, CGFloat weight, BOOL italic, int fa
         for (NSString *name in fallbacks) {
             [cascade addObject:[VivaFontDescriptor fontDescriptorWithFontAttributes:@{VivaFontFamilyAttribute: name}]];
         }
+        NSArray *interfaceFallbacks = viva_interface_fallback_descriptors();
+        if (interfaceFallbacks != nil) {
+            [cascade addObjectsFromArray:interfaceFallbacks];
+        }
         NSArray *languageCascade = viva_language_cascade(base);
         if (languageCascade != nil) {
             [cascade addObjectsFromArray:languageCascade];

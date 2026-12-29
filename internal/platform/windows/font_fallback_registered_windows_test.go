@@ -60,3 +60,43 @@ func TestRegisteredFontDrawsFallbackCharacters(t *testing.T) {
 		t.Fatal("the fallback changed how the primary draws the characters it has")
 	}
 }
+
+func TestInterfaceFontFallbacksDrawRegisteredCharacters(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	engine, err := theTextEngine()
+	if err != nil {
+		t.Skipf("no DirectWrite: %v", err)
+	}
+	family, unregister, err := engine.RegisterFont(testIconsFont)
+	if err != nil {
+		t.Fatalf("register the test font: %v", err)
+	}
+	defer unregister()
+	defer engine.SetFontFallbacks()
+
+	style := gfx.TextStyle{Size: 20, Color: gfx.Color{Red: 1, Green: 1, Blue: 1, Alpha: 1}}
+	boxed, err := engine.RasterizeText("\U0010FFFE", style, 1, 48, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := engine.RasterizeText(testIcon, style, 1, 48, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	genBefore := engine.FontGeneration()
+	engine.SetFontFallbacks(family)
+	if engine.FontGeneration() == genBefore {
+		t.Fatal("SetFontFallbacks did not advance FontGeneration")
+	}
+	after, err := engine.RasterizeText(testIcon, style, 1, 48, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(after.Pix, boxed.Pix) {
+		t.Fatal("proportional interface text with registered fallback still drew the missing-glyph box")
+	}
+	if bytes.Equal(after.Pix, before.Pix) {
+		t.Fatal("SetFontFallbacks changed no pixels for a character only in the registered fallback")
+	}
+}

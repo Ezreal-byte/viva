@@ -10,6 +10,15 @@
 // Traditional Chinese fallback faces. It returns whether the language changed.
 int viva_text_set_language(const char *language);
 
+// viva_text_set_interface_fallbacks names explicit fallback families prepended
+// before the language/system cascade list for proportional interface fonts. It
+// returns whether the fallback list changed.
+int viva_text_set_interface_fallbacks(const char *const *names, int count);
+
+// viva_interface_fallback_descriptors returns retained-by-cache CTFontDescriptors
+// for the configured interface fallback families, or nil when none are set.
+NSArray *viva_interface_fallback_descriptors(void);
+
 // viva_language_cascade returns the default fallback fonts CoreText picks for
 // font's face at the application's text language, in preference order, or nil
 // without a language or a cascade. The list is retained by the cache: the caller

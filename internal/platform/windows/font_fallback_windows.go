@@ -14,9 +14,10 @@ type unicodeRange struct{ first, last uint32 }
 
 // faceFallback is the font fallback a face draws the characters its family lacks with.
 type faceFallback struct {
-	face     gfx.MonoFace
-	fonts    uint32  // customFonts.revision the fallback was built against
-	fallback uintptr // an IDWriteFontFallback; 0 when it could not be made
+	face        gfx.MonoFace
+	fonts       uint32  // customFonts.revision the fallback was built against
+	fallbackRev uint32  // engine.fallbackRev when extra interface fallbacks were included
+	fallback    uintptr // an IDWriteFontFallback; 0 when it could not be made
 }
 
 // fontFallback is the IDWriteFontFallback of a face, built the first time the face is
@@ -25,22 +26,43 @@ type faceFallback struct {
 // without fallback families, and where IDWriteFactory2 (Windows 8.1) is missing; the
 // text then takes the layout's default fallback, as it always did.
 func (rasterizer *directRasterizer) fontFallback(face gfx.MonoFace) uintptr {
-	names := gfx.MonoFallbacks(face)
-	if len(names) == 0 {
+	return rasterizer.fontFallbackWith(face, nil, 0)
+}
+
+func (rasterizer *directRasterizer) fontFallbackWith(face gfx.MonoFace, extra []string, fallbackRev uint32) uintptr {
+	base := gfx.MonoFallbacks(face)
+	if len(base) == 0 && len(extra) == 0 {
 		return 0
 	}
 	customFonts.RLock()
 	fonts := customFonts.revision
 	customFonts.RUnlock()
 	for _, known := range rasterizer.fallbacks {
-		if known.face == face && known.fonts == fonts {
+		if known.face == face && known.fonts == fonts && known.fallbackRev == fallbackRev {
 			return known.fallback
+		}
+	}
+	names := base
+	if len(extra) > 0 {
+		names = make([]string, 0, len(base)+len(extra))
+		names = append(names, base...)
+		for _, name := range extra {
+			duplicate := false
+			for _, existing := range names {
+				if existing == name {
+					duplicate = true
+					break
+				}
+			}
+			if !duplicate {
+				names = append(names, name)
+			}
 		}
 	}
 	fallback := rasterizer.buildFontFallback(names)
 	// An older revision stays until the rasterizer closes: a text format made
 	// earlier may hold it, and fonts are registered before the first paint.
-	rasterizer.fallbacks = append(rasterizer.fallbacks, faceFallback{face: face, fonts: fonts, fallback: fallback})
+	rasterizer.fallbacks = append(rasterizer.fallbacks, faceFallback{face: face, fonts: fonts, fallbackRev: fallbackRev, fallback: fallback})
 	return fallback
 }
 

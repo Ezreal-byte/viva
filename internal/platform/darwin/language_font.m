@@ -25,11 +25,60 @@ int viva_text_set_language(const char *language) {
 // every time a line is shaped, and deriving it again per line is wasted work. The
 // list is keyed by the face and the language, so a change of either misses.
 static NSMutableDictionary<NSString *, NSArray *> *viva_language_cascades;
+static NSArray<NSString *> *viva_interface_fallbacks;
+static NSArray *viva_interface_fallback_descs;
 static NSObject *viva_language_cascade_lock(void) {
     static NSObject *lock;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ lock = [[NSObject alloc] init]; });
     return lock;
+}
+
+int viva_text_set_interface_fallbacks(const char *const *names, int count) {
+    @autoreleasepool {
+        NSMutableArray<NSString *> *next = [NSMutableArray arrayWithCapacity:(count > 0 ? (NSUInteger)count : 0)];
+        for (int i = 0; i < count; i++) {
+            if (names == NULL || names[i] == NULL || names[i][0] == '\0') {
+                continue;
+            }
+            NSString *family = [NSString stringWithUTF8String:names[i]];
+            if (family == nil || family.length == 0 || [next containsObject:family]) {
+                continue;
+            }
+            [next addObject:family];
+        }
+        @synchronized(viva_language_cascade_lock()) {
+            NSArray<NSString *> *current = viva_interface_fallbacks != nil ? viva_interface_fallbacks : @[];
+            if ([current isEqualToArray:next]) {
+                return 0;
+            }
+            [viva_interface_fallbacks release];
+            [viva_interface_fallback_descs release];
+            if (next.count == 0) {
+                viva_interface_fallbacks = nil;
+                viva_interface_fallback_descs = nil;
+            } else {
+                viva_interface_fallbacks = [next copy];
+                NSMutableArray *descs = [[NSMutableArray alloc] initWithCapacity:next.count];
+                for (NSString *family in next) {
+                    NSDictionary *attrs = @{(__bridge NSString *)kCTFontFamilyNameAttribute: family};
+                    CTFontDescriptorRef desc = CTFontDescriptorCreateWithAttributes((__bridge CFDictionaryRef)attrs);
+                    if (desc != NULL) {
+                        [descs addObject:(__bridge id)desc];
+                        CFRelease(desc);
+                    }
+                }
+                viva_interface_fallback_descs = descs;
+            }
+            return 1;
+        }
+    }
+}
+
+NSArray *viva_interface_fallback_descriptors(void) {
+    @synchronized(viva_language_cascade_lock()) {
+        return [[viva_interface_fallback_descs retain] autorelease];
+    }
 }
 
 // viva_language_cascade returns the default fallback fonts CoreText picks for
@@ -73,17 +122,26 @@ NSArray *viva_language_cascade(CTFontRef font) {
     }
 }
 
-// viva_language_font copies base with the cascade list for viva_text_language as
-// its font fallback, taking the application's language over the system's. It
-// consumes base's reference and returns a retained font: the copy, or base when
-// there is no language or no cascade.
+// viva_language_font copies base with the configured interface fallbacks and the
+// cascade list for viva_text_language as its font fallback, taking explicit
+// fallbacks and the application's language over the system's. It consumes base's
+// reference and returns a retained font: the copy, or base when neither is set.
 CTFontRef viva_language_font(CTFontRef base) {
     if (base == NULL) {
         return NULL;
     }
-    NSArray *cascade = viva_language_cascade(base);
-    if (cascade == nil) {
+    NSArray *interfaceFallbacks = viva_interface_fallback_descriptors();
+    NSArray *languageCascade = viva_language_cascade(base);
+    if (interfaceFallbacks.count == 0 && languageCascade == nil) {
         return base;
+    }
+    NSArray *cascade = languageCascade;
+    if (interfaceFallbacks.count > 0) {
+        NSMutableArray *combined = [NSMutableArray arrayWithArray:interfaceFallbacks];
+        if (languageCascade != nil) {
+            [combined addObjectsFromArray:languageCascade];
+        }
+        cascade = combined;
     }
     CTFontDescriptorRef descriptor = CTFontCopyFontDescriptor(base);
     if (descriptor == NULL) {
