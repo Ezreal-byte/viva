@@ -31,6 +31,10 @@ NSArray *viva_language_cascade(CTFontRef font);
 // base when there is no language or no cascade.
 CTFontRef viva_language_font(CTFontRef base);
 
+// viva_interface_font is viva_language_font for proportional interface fonts,
+// prepending any explicit interface fallback families before the language cascade.
+CTFontRef viva_interface_font(CTFontRef base);
+
 // viva_language_forget drops the cached cascades, for when the installed fonts may
 // have changed.
 void viva_language_forget(void);

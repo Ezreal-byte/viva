@@ -125,7 +125,6 @@ func (engine *TextEngine) SetFontFallbacks(families ...string) {
 	if C.viva_text_set_interface_fallbacks(ptr, C.int(len(cNames))) == 0 {
 		return
 	}
-	C.viva_language_forget()
 	engine.cache.Clear()
 	if engine.italicCache != nil {
 		engine.italicCache.Clear()
@@ -133,6 +132,7 @@ func (engine *TextEngine) SetFontFallbacks(families ...string) {
 	engine.generation.Add(1)
 }
 
+// SetTextLanguage implements gfx.TextLanguageAware: the language the text is
 // written in, as a BCP 47 tag, or "" for the system's own. The name is told to C,
 // which builds the fallback cascade for that language, and everything shaped in
 // another language is forgotten.

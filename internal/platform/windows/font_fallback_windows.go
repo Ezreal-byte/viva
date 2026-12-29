@@ -37,7 +37,8 @@ func (rasterizer *directRasterizer) fontFallbackWith(face gfx.MonoFace, extra []
 	customFonts.RLock()
 	fonts := customFonts.revision
 	customFonts.RUnlock()
-	for _, known := range rasterizer.fallbacks {
+	for index := range rasterizer.fallbacks {
+		known := &rasterizer.fallbacks[index]
 		if known.face == face && known.fonts == fonts && known.fallbackRev == fallbackRev {
 			return known.fallback
 		}
@@ -60,8 +61,17 @@ func (rasterizer *directRasterizer) fontFallbackWith(face gfx.MonoFace, extra []
 		}
 	}
 	fallback := rasterizer.buildFontFallback(names)
-	// An older revision stays until the rasterizer closes: a text format made
-	// earlier may hold it, and fonts are registered before the first paint.
+	// Replace any superseded entry for the same face slot; existing text formats
+	// hold their own COM reference on the prior fallback.
+	hasExtra := fallbackRev > 0
+	for index := range rasterizer.fallbacks {
+		known := &rasterizer.fallbacks[index]
+		if known.face == face && (known.fallbackRev > 0) == hasExtra {
+			release(&known.fallback)
+			*known = faceFallback{face: face, fonts: fonts, fallbackRev: fallbackRev, fallback: fallback}
+			return fallback
+		}
+	}
 	rasterizer.fallbacks = append(rasterizer.fallbacks, faceFallback{face: face, fonts: fonts, fallbackRev: fallbackRev, fallback: fallback})
 	return fallback
 }

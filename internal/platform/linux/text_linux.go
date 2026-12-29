@@ -422,8 +422,10 @@ func (services *textServices) descriptionAt(family string, size float32, weight 
 				suffix := strings.TrimPrefix(family, proportionalFamily)
 				base := proportionalFamily
 				if services.fontGetFamily != nil {
-					if parsed := cStringAt(services.fontGetFamily(description)); parsed != "" {
-						base = parsed
+					if ptr := services.fontGetFamily(description); ptr != nil {
+						if parsed := cStringAt(ptr); parsed != "" {
+							base = parsed
+						}
 					}
 				}
 				combined := cString(base + suffix)

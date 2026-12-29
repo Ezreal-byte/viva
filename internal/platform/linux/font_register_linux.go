@@ -101,6 +101,12 @@ func (engine *textEngine) changeFonts(app *fontConfigApp, edit func() error) err
 	}
 	app.configChanged(engine.services.fontMapGetDefault())
 	engine.cache.Clear()
+	if engine.italicCache != nil {
+		engine.italicCache.Clear()
+	}
+	if engine.services.inkCache != nil {
+		clear(engine.services.inkCache)
+	}
 	engine.generation.Add(1)
 	return nil
 }

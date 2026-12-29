@@ -61,10 +61,10 @@ int viva_text_set_interface_fallbacks(const char *const *names, int count) {
                 viva_interface_fallbacks = [next copy];
                 NSMutableArray *descs = [[NSMutableArray alloc] initWithCapacity:next.count];
                 for (NSString *family in next) {
-                    NSDictionary *attrs = @{(__bridge NSString *)kCTFontFamilyNameAttribute: family};
-                    CTFontDescriptorRef desc = CTFontDescriptorCreateWithAttributes((__bridge CFDictionaryRef)attrs);
+                    NSDictionary *attrs = @{(NSString *)kCTFontFamilyNameAttribute: family};
+                    CTFontDescriptorRef desc = CTFontDescriptorCreateWithAttributes((CFDictionaryRef)attrs);
                     if (desc != NULL) {
-                        [descs addObject:(__bridge id)desc];
+                        [descs addObject:(id)desc];
                         CFRelease(desc);
                     }
                 }
@@ -83,8 +83,8 @@ NSArray *viva_interface_fallback_descriptors(void) {
 
 // viva_language_cascade returns the default fallback fonts CoreText picks for
 // font's face at viva_text_language, in preference order, or nil without a
-// language or a cascade. The list is retained by the cache: the caller does not
-// release it.
+// language or a cascade. The returned array is autoreleased so concurrent
+// viva_language_forget calls cannot deallocate it mid-use.
 NSArray *viva_language_cascade(CTFontRef font) {
     if (font == NULL || viva_text_language[0] == '\0') {
         return nil;
@@ -102,7 +102,7 @@ NSArray *viva_language_cascade(CTFontRef font) {
     @synchronized(viva_language_cascade_lock()) {
         NSArray *known = [viva_language_cascades objectForKey:key];
         if (known != nil) {
-            return known;
+            return [[known retain] autorelease];
         }
         CFArrayRef list = CTFontCopyDefaultCascadeListForLanguages(font, (CFArrayRef)[NSArray arrayWithObject:language]);
         if (list == NULL) {
@@ -118,36 +118,19 @@ NSArray *viva_language_cascade(CTFontRef font) {
         }
         [viva_language_cascades setObject:cascade forKey:key];
         [cascade release];
-        return [viva_language_cascades objectForKey:key];
+        return [[[viva_language_cascades objectForKey:key] retain] autorelease];
     }
 }
 
-// viva_language_font copies base with the configured interface fallbacks and the
-// cascade list for viva_text_language as its font fallback, taking explicit
-// fallbacks and the application's language over the system's. It consumes base's
-// reference and returns a retained font: the copy, or base when neither is set.
-CTFontRef viva_language_font(CTFontRef base) {
-    if (base == NULL) {
-        return NULL;
-    }
-    NSArray *interfaceFallbacks = viva_interface_fallback_descriptors();
-    NSArray *languageCascade = viva_language_cascade(base);
-    if (interfaceFallbacks.count == 0 && languageCascade == nil) {
+static CTFontRef viva_apply_cascade_font(CTFontRef base, NSArray *cascade) {
+    if (base == NULL || cascade.count == 0) {
         return base;
-    }
-    NSArray *cascade = languageCascade;
-    if (interfaceFallbacks.count > 0) {
-        NSMutableArray *combined = [NSMutableArray arrayWithArray:interfaceFallbacks];
-        if (languageCascade != nil) {
-            [combined addObjectsFromArray:languageCascade];
-        }
-        cascade = combined;
     }
     CTFontDescriptorRef descriptor = CTFontCopyFontDescriptor(base);
     if (descriptor == NULL) {
         return base;
     }
-    NSDictionary *attributes = [NSDictionary dictionaryWithObject:cascade forKey:(__bridge NSString *)kCTFontCascadeListAttribute];
+    NSDictionary *attributes = [NSDictionary dictionaryWithObject:cascade forKey:(NSString *)kCTFontCascadeListAttribute];
     CTFontDescriptorRef stacked = CTFontDescriptorCreateCopyWithAttributes(descriptor, (CFDictionaryRef)attributes);
     CFRelease(descriptor);
     if (stacked == NULL) {
@@ -160,6 +143,36 @@ CTFontRef viva_language_font(CTFontRef base) {
     }
     CFRelease(base);
     return copy;
+}
+
+// viva_language_font copies base with the cascade list for viva_text_language as
+// its font fallback, taking the application's language over the system's. It
+// consumes base's reference and returns a retained font: the copy, or base when
+// there is no language or no cascade.
+CTFontRef viva_language_font(CTFontRef base) {
+    if (base == NULL) {
+        return NULL;
+    }
+    return viva_apply_cascade_font(base, viva_language_cascade(base));
+}
+
+// viva_interface_font copies base with configured interface fallbacks prepended
+// before the language cascade list. It consumes base's reference and returns a
+// retained font.
+CTFontRef viva_interface_font(CTFontRef base) {
+    if (base == NULL) {
+        return NULL;
+    }
+    NSArray *interfaceFallbacks = viva_interface_fallback_descriptors();
+    NSArray *languageCascade = viva_language_cascade(base);
+    if (interfaceFallbacks.count == 0) {
+        return viva_apply_cascade_font(base, languageCascade);
+    }
+    NSMutableArray *combined = [NSMutableArray arrayWithArray:interfaceFallbacks];
+    if (languageCascade != nil) {
+        [combined addObjectsFromArray:languageCascade];
+    }
+    return viva_apply_cascade_font(base, combined);
 }
 
 void viva_language_forget(void) {
