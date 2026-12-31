@@ -381,6 +381,7 @@ typedef struct {
     int window_mode;
     float titlebar_height;
     float traffic_light_scale;
+    int hide_traffic_lights;
     int close_intercept_enabled;
     uintptr_t callback_handle;
     // Where a panel opens: the screen rectangle of its status item, in the
@@ -507,6 +508,7 @@ int viva_view_update_rectangles(
  * renderer lost its resources; the scene must be sent again as a rebuild.
  * Returns 0 on success. */
 int viva_view_recover(void *view);
+void viva_view_hide_traffic_lights(void *view, int hidden);
 /* Sets the custom-titlebar edge color. Non-opaque colors hide the inner edge;
  * visible controls whether the edge is shown during fullscreen transitions. */
 int viva_view_set_window_border_color(
@@ -674,8 +676,8 @@ int viva_text_input_caret_should_blink(
     int hide_native_overlays
 );
 // viva_text_input_should_interpret_key says whether a key goes to the text
-// system instead of the application. A composing input method owns Enter and
-// Escape; a single-line field keeps Tab's application routing.
+// system instead of the application. A composing input method owns Enter,
+// Escape and Tab. Outside composition Tab traverses application focus.
 int viva_text_input_should_interpret_key(int enabled, int multiline, int composing, int key);
 // viva_text_input_should_interpret_key_ex adds the Enter-routing policy: a field
 // that asked for it sends Return to the application as a raw key event while it
@@ -725,8 +727,6 @@ int viva_text_set_language(const char *language);
 // viva_text_set_interface_fallbacks names explicit fallback families prepended
 // before the language/system cascade list for proportional interface fonts.
 int viva_text_set_interface_fallbacks(const char *const *names, int count);
-// viva_language_forget drops the cached cascades when fonts or fallbacks change.
-void viva_language_forget(void);
 // viva_text_set_interface_weights names the OS/2 weights the interface's main and bold
 // text are drawn at (0 for the platform's own); it returns whether either changed.
 int viva_text_set_interface_weights(int main, int bold);
@@ -804,6 +804,9 @@ void viva_register_mono_family(int face, const char *utf8, int classic, const ch
 char *viva_list_mono_families(void);
 // viva_list_font_families is the same for every installed family, fixed-pitch or not.
 char *viva_list_font_families(void);
+// viva_list_font_family_infos returns "<flags>\t<family>" lines for every installed
+// family (bit 1: monospace, bit 2: symbol/non-Latin, bit 4: supports CJK).
+char *viva_list_font_family_infos(void);
 
 // viva_drag_item is one file of a promised drag: the name offered to the
 // target, whether it is a folder, and the value the application uses to produce

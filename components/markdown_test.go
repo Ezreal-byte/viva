@@ -2,8 +2,10 @@ package components
 
 import (
 	"fmt"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/vivaui/viva/base"
@@ -1549,6 +1551,48 @@ func BenchmarkMarkdownImageLayout(b *testing.B) {
 	}
 }
 
+func TestMarkdownTextColorsCanChangeWithoutRelayout(t *testing.T) {
+	const src = "## Title **emphasis** `nested`\n\nbody **bold** `inline` [**link**](https://example.com)\n\n" +
+		"> quote **quoted**\n\n```\nfenced\n```"
+	view, _ := layoutMarkdown(t, src, 500, MarkdownStyle{Size: 12})
+	look := MarkdownLookFor(gfx.DarkTheme())
+	check := func(want map[string]gfx.Color) {
+		t.Helper()
+		var canvas gfx.Canvas
+		view.Paint(&canvas, MarkdownPaint{Look: look})
+		for _, label := range canvas.Texts() {
+			color, ok := want[label.Value]
+			if !ok {
+				continue
+			}
+			if label.Style.Color != color {
+				t.Errorf("%q color = %v, want %v", label.Value, label.Style.Color, color)
+			}
+			for _, run := range canvas.TextRuns(label) {
+				if run.Color != color {
+					t.Errorf("%q run color = %v, want %v", label.Value, run.Color, color)
+				}
+			}
+			delete(want, label.Value)
+		}
+		if len(want) != 0 {
+			t.Errorf("missing labels: %v", want)
+		}
+	}
+	check(map[string]gfx.Color{
+		"Title": look.Text, "bold": look.Text, "inline": look.Text, "quoted": look.Muted,
+	})
+	look.Heading = gfx.Color{Red: 1, Alpha: 1}
+	check(map[string]gfx.Color{"Title": look.Heading, "emphasis": look.Heading, "nested": look.Heading})
+	look.Strong = gfx.Color{Green: 1, Alpha: 1}
+	look.InlineCodeText = gfx.Color{Blue: 1, Alpha: 1}
+	check(map[string]gfx.Color{
+		"Title": look.Heading, "emphasis": look.Strong, "nested": look.InlineCodeText,
+		"body": look.Text, "bold": look.Strong, "inline": look.InlineCodeText, "link": look.Link,
+		"quote": look.Muted, "quoted": look.Strong, "fenced": look.Text,
+	})
+}
+
 func TestHighlightedCodeIsDrawnInColoredRunsThatKeepTheText(t *testing.T) {
 	// A toy highlighter: every "#" to the end of the line is a comment, and the
 	// quoted words are strings.
@@ -2137,6 +2181,56 @@ func TestMarkdownCodeImageDrawsAFencedBlockAsAPicture(t *testing.T) {
 	_ = doc
 }
 
+// A picture a layout no longer shows is the garbage collector's once the view
+// is laid out again: neither the image list nor the inline scratch the view
+// reuses keeps it, whether a fenced block drew it or an inline image did. The
+// inline image comes after words, so the shorter text laid out next does not
+// write over its place in the scratch.
+func TestMarkdownReleasesThePicturesALayoutNoLongerShows(t *testing.T) {
+	for _, tc := range []struct{ name, src string }{
+		{"fenced", "```mermaid\ngraph LR\n```\n"},
+		{"inline", "one two three four five six seven eight ![diagram](d.png)\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			released := make(chan struct{}, 1)
+			pixels := make([]byte, 64*64*4)
+			runtime.AddCleanup(&pixels[0], func(chan struct{}) { released <- struct{}{} }, released)
+			bitmap := gfx.Bitmap{Pix: pixels, Width: 64, Height: 64, Stride: 64 * 4, ID: 1}
+			pixels = nil
+			style := MarkdownStyle{Size: 12,
+				CodeImage: func(string, string) (gfx.Bitmap, float32, bool) { return bitmap, 1, true },
+				Image:     func(string) (gfx.Bitmap, bool) { return bitmap, true },
+			}
+			var doc markdown.Document
+			doc.Parse(tc.src)
+			view := &MarkdownView{}
+			view.Layout(markdownCanvas(), style, &doc, 300)
+			if len(view.images) != 1 {
+				t.Fatalf("images = %+v, want the picture laid out", view.images)
+			}
+			// The picture is gone from the document, and the hooks no longer
+			// hold it.
+			bitmap = gfx.Bitmap{}
+			doc.Parse("x\n")
+			view.Layout(markdownCanvas(), style, &doc, 300)
+			if len(view.images) != 0 {
+				t.Fatalf("images = %+v after the picture was removed", view.images)
+			}
+			for range 20 {
+				runtime.GC()
+				select {
+				case <-released:
+					runtime.KeepAlive(view)
+					return
+				case <-time.After(10 * time.Millisecond):
+				}
+			}
+			runtime.KeepAlive(view)
+			t.Fatal("the picture is still reachable from the view after a layout without it")
+		})
+	}
+}
+
 func TestMarkdownImagesInsideHeadingsListsQuotesAndTables(t *testing.T) {
 	icon := gfx.Bitmap{Pix: make([]byte, 40*20*4), Width: 40, Height: 20, Stride: 40 * 4}
 	style := MarkdownStyle{Size: 12, Image: func(string) (gfx.Bitmap, bool) { return icon, true }}
@@ -2343,6 +2437,39 @@ func TestLayoutAppendStartsOverForABuiltDocument(t *testing.T) {
 	want.Layout(canvas, style, &doc, 300)
 	if !sameLayout(&grown, &want) {
 		t.Fatal("a built document grown by a Labeled block: the appended layout differs from the whole one")
+	}
+}
+
+func TestLayoutAppendRespectsLinkPolicyChanges(t *testing.T) {
+	const source = "[First](https://example.com/first)\n\nSecond paragraph.\n"
+	const target = "https://example.com/first"
+	deny := markdown.ParseOptions{AllowLink: func(string) bool { return false }}
+	allow := markdown.ParseOptions{AllowLink: func(string) bool { return true }}
+	for _, tt := range []struct {
+		name          string
+		before, after markdown.ParseOptions
+		want          int
+	}{
+		{"custom to custom", allow, deny, 0},
+		{"default to custom", markdown.ParseOptions{}, deny, 0},
+		{"custom to default", deny, markdown.ParseOptions{}, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			canvas := markdownCanvas()
+			style := MarkdownStyle{Size: 12}
+			var doc markdown.Document
+			var view MarkdownView
+			doc.ParseWithOptions(source, tt.before)
+			view.Layout(canvas, style, &doc, 300)
+			doc.ParseWithOptions(source+"\nThird paragraph.", tt.after)
+			view.LayoutAppend(canvas, style, &doc, 300)
+			if got := view.LinkCount(); got != tt.want {
+				t.Fatalf("link count after appending = %d, want %d", got, tt.want)
+			}
+			if tt.want != 0 && view.Link(0) != target {
+				t.Fatalf("link after appending = %q, want %q", view.Link(0), target)
+			}
+		})
 	}
 }
 
@@ -2591,5 +2718,143 @@ func TestMarkdownCodeImageAsksAgainAsAFencedBlockGrows(t *testing.T) {
 	}
 	if len(view.images) != 1 {
 		t.Fatalf("the finished block laid out with %d pictures, want the diagram Layout draws", len(view.images))
+	}
+}
+
+func TestMarkdownSpanDecorationColorAndNoUnderline(t *testing.T) {
+	var doc markdown.Document
+	doc.AppendParagraph(0, 0, []markdown.Span{
+		{Text: "body "},
+		{Text: "@pill", Link: "note://pill"},
+		{Text: " "},
+		{Text: "plain-link", Link: "note://plain"},
+		{Text: " "},
+		{Text: "fallback-badge", Link: "note://fallback"},
+	})
+	doc.AppendParagraph(1, 0, []markdown.Span{
+		{Text: "quoted"},
+	})
+
+	pillColor := gfx.Color{Red: 0.9, Green: 0.1, Blue: 0.2, Alpha: 1}
+	quoteColor := gfx.Color{Red: 0.1, Green: 0.7, Blue: 0.3, Alpha: 1}
+	style := MarkdownStyle{
+		Size: 12,
+		DecorateSpan: func(sp markdown.Span) (MarkdownSpanDecoration, bool) {
+			switch sp.Text {
+			case "@pill":
+				return MarkdownSpanDecoration{
+					Fill: gfx.Color{Red: 0.2, Alpha: 1}, Color: pillColor,
+					Radius: 4, PadX: 4, PadY: 1, NoUnderline: true,
+				}, true
+			case "fallback-badge":
+				return MarkdownSpanDecoration{
+					Fill: gfx.Color{Blue: 0.2, Alpha: 1}, Radius: 4, PadX: 4,
+				}, true
+			case "quoted":
+				return MarkdownSpanDecoration{Color: quoteColor, PadX: 2}, true
+			}
+			return MarkdownSpanDecoration{}, false
+		},
+	}
+
+	canvas := markdownCanvas()
+	var view MarkdownView
+	view.Layout(canvas, style, &doc, 400)
+
+	if view.LinkCount() != 3 {
+		t.Fatalf("LinkCount = %d, want 3", view.LinkCount())
+	}
+	if view.Link(0) != "note://pill" || view.Link(1) != "note://plain" || view.Link(2) != "note://fallback" {
+		t.Fatalf("links = [%q, %q, %q]", view.Link(0), view.Link(1), view.Link(2))
+	}
+	if got := view.SelectedText(base.TextRange{Focus: view.TextLen()}); got != "body @pill plain-link fallback-badge\nquoted" {
+		t.Fatalf("SelectedText = %q", got)
+	}
+
+	look := MarkdownLook{
+		Text:  gfx.Color{Red: 0.1, Green: 0.1, Blue: 0.1, Alpha: 1},
+		Muted: gfx.Color{Red: 0.4, Green: 0.4, Blue: 0.4, Alpha: 1},
+		Link:  gfx.Color{Blue: 0.8, Alpha: 1},
+	}
+	scope := gfx.Scope(7)
+	paintWithHover := func(hover gfx.ID) *gfx.Canvas {
+		c := &gfx.Canvas{}
+		c.SetInteraction(hover, gfx.ID{}, gfx.ID{}, false)
+		view.Paint(c, MarkdownPaint{Look: look, X: 10, Y: 20, Links: scope})
+		return c
+	}
+
+	painted := paintWithHover(gfx.ID{})
+	textColors := make(map[string]gfx.Color)
+	for _, txt := range painted.Texts() {
+		textColors[txt.Value] = txt.Style.Color
+	}
+	if textColors["@pill"] != pillColor {
+		t.Errorf("@pill color = %+v, want %+v", textColors["@pill"], pillColor)
+	}
+	if textColors["plain-link"] != look.Link {
+		t.Errorf("plain-link color = %+v, want %+v", textColors["plain-link"], look.Link)
+	}
+	if textColors["fallback-badge"] != look.Link {
+		t.Errorf("fallback-badge color = %+v, want link fallback %+v", textColors["fallback-badge"], look.Link)
+	}
+	if textColors["quoted"] != quoteColor {
+		t.Errorf("quoted color = %+v, want %+v", textColors["quoted"], quoteColor)
+	}
+
+	// Link hit-testing stays intact and NoUnderline suppresses hover underline.
+	hits := painted.Hits()
+	if len(hits) != 3 {
+		t.Fatalf("link hits = %d, want 3", len(hits))
+	}
+	hasUnderline := func(c *gfx.Canvas) bool {
+		for _, r := range c.Rectangles() {
+			if r.Color == look.Link && r.Bounds.Height == 1 {
+				return true
+			}
+		}
+		return false
+	}
+	if hasUnderline(paintWithHover(hits[0].ID)) {
+		t.Error("hovered @pill with NoUnderline painted an underline")
+	}
+	if !hasUnderline(paintWithHover(hits[1].ID)) {
+		t.Error("hovered plain-link did not paint an underline")
+	}
+	if !hasUnderline(paintWithHover(hits[2].ID)) {
+		t.Error("hovered fallback-badge without NoUnderline did not paint an underline")
+	}
+}
+
+func TestMarkdownDecoratedColorWarmPaintAllocatesNothing(t *testing.T) {
+	var doc markdown.Document
+	doc.AppendParagraph(0, 0, []markdown.Span{
+		{Text: "open "},
+		{Text: "@note", Link: "note://1"},
+	})
+	style := MarkdownStyle{
+		Size: 12,
+		DecorateSpan: func(sp markdown.Span) (MarkdownSpanDecoration, bool) {
+			if sp.Link == "" {
+				return MarkdownSpanDecoration{}, false
+			}
+			return MarkdownSpanDecoration{
+				Fill: gfx.Color{Red: 0.2, Alpha: 1}, Color: gfx.Color{Green: 0.9, Alpha: 1},
+				Radius: 4, PadX: 4, PadY: 1, NoUnderline: true,
+			}, true
+		},
+	}
+	canvas := markdownCanvas()
+	var view MarkdownView
+	look := MarkdownLookFor(gfx.LightTheme())
+	scope := gfx.Scope(3)
+	view.Layout(canvas, style, &doc, 220)
+	run := func() {
+		canvas.Reset()
+		view.Paint(canvas, MarkdownPaint{Look: look, Links: scope})
+	}
+	run()
+	if allocs := testing.AllocsPerRun(20, run); allocs != 0 {
+		t.Errorf("warm decorated paint allocated %v times, want 0", allocs)
 	}
 }

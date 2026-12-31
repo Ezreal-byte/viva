@@ -29,6 +29,7 @@ import "slices"
 // opens an animated paint pass (end it with EndFrame before Embed).
 func (canvas *Canvas) BeginEmbedded(parent *Canvas, mount Scope) {
 	canvas.Reset()
+	parent.noteClickAsk(true) // what the view asks, it asks its own canvas
 	canvas.tree = parent.Tree()
 	canvas.iconCache = parent.icons()
 	// Position, clip and order are applied at replay. Siblings can share
@@ -82,7 +83,9 @@ func (canvas *Canvas) Embed(child *Canvas, origin Point, mount Scope) {
 		return
 	}
 	canvas.listensForClicks = canvas.listensForClicks || child.listensForClicks
-	canvas.listensForPointer = canvas.listensForPointer || child.listensForPointer
+	if child.ListensForPointer() {
+		canvas.pointerRegistrations++
+	}
 	canvas.consumed = canvas.consumed || child.consumed
 	layer := canvas.currentLayer()
 	outer, hasOuter := canvas.clipSnapshot()

@@ -3,7 +3,6 @@
 package app
 
 import (
-	"fmt"
 	"runtime"
 	"slices"
 	"sync"
@@ -31,9 +30,6 @@ func RunCanvas(config Config, canvas *gfx.Canvas) error {
 	if normalized.Watermark.Text != "" && !Supports(CapabilityWindowWatermark) {
 		reportUnsupportedWatermark()
 	}
-	if normalized.TextInput != nil && !nativeTextInputSupported {
-		return fmt.Errorf("%w: native text input", ErrUnsupported)
-	}
 	if runner == nil {
 		// A reload worker opens no window: it binds no Delivery and ends none.
 		if handled, err := runReloadWorkerIfEnabled(normalized, canvas); handled {
@@ -53,6 +49,9 @@ func RunCanvas(config Config, canvas *gfx.Canvas) error {
 	if err := checkNativeApplicationThread(); err != nil {
 		return err
 	}
+	// The window opens once the first frame is laid out: what its graphics
+	// need is made meanwhile.
+	defer prepareNativeGraphics()()
 	canvas.SetReduceMotion(nativeReduceMotion())
 	canvas.SetTextEngine(nativeTextEngine())
 	painter, err := newPainter(canvas, &normalized)
@@ -60,7 +59,7 @@ func RunCanvas(config Config, canvas *gfx.Canvas) error {
 		return err
 	}
 	painter.setClipboardText = func(value string) { _ = nativeSetClipboardText(value) }
-	painter.clipboardReader = nativeClipboardText
+	painter.clipboardReader = readNativeMenuClipboard
 	painter.enableTextMenu(nativeTextMenus())
 	painter.setCursor = nativeSetCursor
 	painter.setCursorImage = nativeSetCursorImage
@@ -70,6 +69,15 @@ func RunCanvas(config Config, canvas *gfx.Canvas) error {
 	}
 	defer watchDesktopSettings(canvas, native.Waker)()
 	return runNative(native)
+}
+
+// Give a failed menu paste the same feedback as a keyboard paste.
+func readNativeMenuClipboard() (string, error) {
+	value, err := nativeClipboardText()
+	if err != nil {
+		_ = PlaySystemSound(SoundDefault)
+	}
+	return value, err
 }
 
 // frameChangeHandler adapts the application's frame callback to the platform's.
@@ -99,15 +107,6 @@ func borderColorHandler(callback func() Color) func() platform.Color {
 		color := callback()
 		return platform.Color{Red: color.Red, Green: color.Green, Blue: color.Blue, Alpha: color.Alpha}
 	}
-}
-
-// maximizeHandler adapts the application's maximize callback to the platform's.
-// OpenWindow always installs one, so the runtime's own state stays current.
-func maximizeHandler(callback func(bool)) platform.MaximizeHandler {
-	if callback == nil {
-		return nil
-	}
-	return platform.MaximizeHandler(callback)
 }
 
 // traceVisibility reports the window's visibility changes in its frame trace
@@ -257,7 +256,8 @@ func nativeWindowConfig(normalized *Config, painter *painter) (platform.Config, 
 		TextInput:    painter.initialTextInput(),
 		TakeTextMenu: painter.textMenuTaker(),
 		Title:        normalized.Title, Class: normalized.Class, Icon: normalized.Icon.platform(), Width: normalized.Width, Height: normalized.Height,
-		MinWidth: normalized.MinWidth, MinHeight: normalized.MinHeight,
+		TaskbarRelaunchName: normalized.TaskbarRelaunchName,
+		MinWidth:            normalized.MinWidth, MinHeight: normalized.MinHeight,
 		Origin: normalized.originPoint(), HasOrigin: normalized.Origin != nil,
 		Maximized:           normalized.Maximized,
 		WindowMode:          platform.WindowMode(normalized.WindowMode),
@@ -282,7 +282,7 @@ func nativeWindowConfig(normalized *Config, painter *painter) (platform.Config, 
 		OnFrameChange:    frameChangeHandler(normalized.OnFrameChange),
 		OnMinimize:       traceMinimize(painter.trace, minimizeHandler(normalized.OnMinimize)),
 		OnVisibility:     traceVisibility(painter.trace, gate.handler()),
-		OnMaximize:       maximizeHandler(normalized.OnMaximize),
+		OnMaximize:       painter.maximizeHandler(normalized.OnMaximize),
 		OnFullscreen:     painter.fullscreenHandler(normalized.OnFullscreen),
 		OnReopen:         normalized.onReopen,
 		OnPointer:        pointerHandler,
@@ -309,13 +309,16 @@ func nativeWindowConfig(normalized *Config, painter *painter) (platform.Config, 
 		OnClosed:         traceClosed(painter.trace, normalized.OnClosed),
 		DynamicTextInput: normalized.TextInput != nil,
 
-		D3D11LowMemoryUploads: normalized.D3D11LowMemoryUploads,
+		D3D11LegacyUploads: normalized.D3D11LegacyUploads,
 	}
 	if normalized.TextInput != nil {
 		config.ReadOnlyTextFocused = func() bool {
 			context, _, _ := painter.focusedTextField()
 			return !context.ID.IsZero() && context.ReadOnly
 		}
+	}
+	if painter.windowChrome != nil {
+		config.WindowChrome = &painter.chrome
 	}
 	config.WindowBorderColor = borderColorHandler(normalized.WindowBorderColor)
 	return config, frames
@@ -333,9 +336,6 @@ func prepareNativeWindow(config Config, canvas *gfx.Canvas) (platform.Config, *p
 	normalized, err := config.normalize()
 	if err != nil {
 		return platform.Config{}, nil, nil, err
-	}
-	if normalized.TextInput != nil && !nativeTextInputSupported {
-		return platform.Config{}, nil, nil, fmt.Errorf("%w: native text input", ErrUnsupported)
 	}
 	if canvas == nil {
 		canvas = &gfx.Canvas{}
@@ -357,7 +357,7 @@ func prepareNativeWindow(config Config, canvas *gfx.Canvas) (platform.Config, *p
 		return platform.Config{}, nil, nil, err
 	}
 	painter.setClipboardText = func(value string) { _ = nativeSetClipboardText(value) }
-	painter.clipboardReader = nativeClipboardText
+	painter.clipboardReader = readNativeMenuClipboard
 	painter.enableTextMenu(nativeTextMenus())
 	painter.setCursor = nativeSetCursor
 	painter.setCursorImage = nativeSetCursorImage

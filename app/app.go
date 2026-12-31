@@ -54,6 +54,13 @@ const (
 	WindowNotification WindowMode = WindowMode(platform.WindowNotification)
 )
 
+// WindowChrome controls the decorations of a WindowCustomTitlebar window.
+// HideControls hides the window buttons (including macOS traffic lights) and
+// makes the canvas's titlebar height and insets zero. HideBorder hides Viva's
+// inner stroke or the Windows system border, not system shadows or rounding.
+// The two flags are independent; the zero value keeps both defaults.
+type WindowChrome = platform.WindowChrome
+
 // Config describes the initial native window.
 type Config struct {
 	Title string
@@ -62,6 +69,11 @@ type Config struct {
 	// the taskbar shows the application's icon. Empty means the executable's file
 	// name, which is what viva package writes into the entry.
 	Class string
+	// TaskbarRelaunchName gives the Windows taskbar a stable display name and
+	// makes it relaunch the current executable without arguments. Set this with
+	// Class for an app that can run without a registered shell shortcut. Empty
+	// leaves relaunching to the shell. Other platforms ignore it.
+	TaskbarRelaunchName string
 	// Icon is the application's picture where the desktop shows one for a window:
 	// the taskbar and Alt+Tab on Windows, the taskbar and title bar on X11. A
 	// packaged application has its icon in its bundle, installer or launcher
@@ -112,16 +124,23 @@ type Config struct {
 	// change. Nil, or a zero field, takes a color that suits ClearColor. Use
 	// TitlebarInsets to keep your own content clear of the buttons.
 	WindowControls func() WindowControlsStyle
+	// WindowChrome is sampled on the window thread before each repaint of a
+	// WindowCustomTitlebar window opened with RunCanvas or Application.OpenWindow.
+	// Request a repaint after changing its result. Run samples it once on startup.
+	// It does not change window bounds, move regions or fullscreen state. With
+	// controls hidden the top edge stays resizable over content unless a hit
+	// claims the edge. Nil keeps the usual controls and border.
+	WindowChrome func() WindowChrome
 	// Anchor places a WindowPanel or WindowNotification beside a status item.
 	// Without one, a WindowPanel is centered on the screen.
 	Anchor     StatusAnchor
 	ClearColor Color
-	// D3D11LowMemoryUploads uses a reusable upload buffer for rectangles and
-	// maps drawing constants and mutable label textures. This can reduce the
-	// private working set on some Windows graphics drivers. The default uses
-	// UpdateSubresource. Windows reads this option when the window opens.
-	// Other platforms ignore it.
-	D3D11LowMemoryUploads bool
+	// D3D11LegacyUploads uses UpdateSubresource for rectangles, drawing
+	// constants and mutable label textures. The default uses a reusable
+	// upload buffer and mapped writes to reduce driver memory overhead.
+	// Windows reads this option when opening the window. Other platforms
+	// ignore it.
+	D3D11LegacyUploads bool
 	// Transparent composites the window over the desktop: the part of the canvas
 	// left at ClearColor's alpha shows what is behind the window. It makes a
 	// ClearColor of zero mean fully transparent instead of the default fill, and
@@ -148,12 +167,15 @@ type Config struct {
 	// then paints as if it were opaque. It runs on the window thread; update
 	// paint state without blocking, and schedule a repaint.
 	OnTransparentChange func(active bool)
-	// WindowBorderColor is read on the window thread at every paint. Windows 11
-	// uses it for the system border around a custom-titlebar window; Windows 10
-	// draws a one-device-pixel border and macOS a one-point border just inside
-	// the content edge. Nil uses ClearColor on Windows and draws no border on
-	// macOS. A transparent color leaves the system's border on Windows 11 and
-	// draws no border on Windows 10 or macOS. Other platforms ignore it.
+	// WindowBorderColor is read on the window thread when painting a visible
+	// border. Windows 11 uses it for the custom titlebar's system border; Windows 10
+	// draws a one-device-pixel border, macOS a one-point border, and Linux a
+	// canvas.BorderWidth(1) border (one device pixel at 100%-150%, two at 200%)
+	// just inside the content edge while neither maximized nor fullscreen. Nil
+	// uses ClearColor on Windows and draws no border on macOS or Linux. A
+	// transparent or non-opaque color leaves the system's border on Windows 11
+	// and draws no inner border on Windows 10, macOS or Linux. Other platforms
+	// ignore it.
 	WindowBorderColor func() Color
 	// WindowBackdrop is read on the window thread after each paint. Windows
 	// 11 22H2+ supports all materials; Windows 10 1809 through 11 21H2 supports

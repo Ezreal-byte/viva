@@ -193,8 +193,9 @@ type FontFamilyAware interface {
 	// when the system's own fonts changed under the engine, and, on an engine
 	// that has the weight's choice (FontThickener, FontWeightAware,
 	// MonoWeightAware), on every SetFontThickening, SetFontWeights or
-	// SetMonoWeights that changed it, and on the engine's SetTextLanguage
-	// (TextLanguageAware) when the language changes. What the canvas or a renderer remembers
+	// SetMonoWeights that changed it, on the engine's SetFontFallbacks
+	// (FontFallbackAware) when the fallback list changes, and on the engine's
+	// SetTextLanguage (TextLanguageAware) when the language changes. What the canvas or a renderer remembers
 	// of shaped text (a cut line, a rasterized label) is stale once it differs
 	// from the generation it was made at. Wrapping around is harmless: only
 	// equality is ever asked.

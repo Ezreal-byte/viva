@@ -1,5 +1,3 @@
-//go:build !ios
-
 #import "core.h"
 #include <pthread.h>
 #include <stdlib.h>
@@ -411,7 +409,9 @@ extern int vivaShortcutEvent(
 // phase: 0 over, 1 leave, 2 drop. paths is the dropped paths joined by NUL, with
 // length bytes; the result is nonzero when the point takes files.
 extern void vivaOpenURL(const char *url);
+extern void vivaOpenURLs(const char *urls, size_t length);
 extern void vivaOpenFile(const char *path);
+extern void vivaOpenFiles(const char *paths, size_t length);
 extern int vivaApplicationQuitRequested(void);
 extern int vivaApplicationReopenRequested(void);
 extern int vivaFileDropEvent(
@@ -794,7 +794,7 @@ int viva_text_input_should_interpret_key(int enabled, int multiline, int composi
 }
 
 int viva_text_input_should_interpret_key_ex(int enabled, int multiline, int composing, int enter_routing, int key) {
-    if (enabled == 0 || key == VIVA_KEY_TAB || (key == VIVA_KEY_ESCAPE && composing == 0)) {
+    if (enabled == 0 || (composing == 0 && (key == VIVA_KEY_TAB || key == VIVA_KEY_ESCAPE))) {
         return 0;
     }
     // The function keys belong to the application, as they do on Windows and
@@ -812,6 +812,79 @@ int viva_text_input_should_interpret_key_ex(int enabled, int multiline, int comp
         return 0;
     }
     return key != VIVA_KEY_ENTER || multiline != 0 || composing != 0;
+}
+
+// viva_text_input_direct_command maps an editing key on a non-terminal field
+// with the host input method off straight to a text command (0 if none), so
+// Backspace and the other editing keys keep working without calling
+// interpretKeyEvent:, which would consult the input context.
+static int viva_text_input_direct_command(int enabled, int multiline, int enter_routing, int modifiers, int key) {
+    if (enabled == 0) {
+        return 0;
+    }
+    int shift = (modifiers & VIVA_MODIFIER_SHIFT) != 0;
+    int base = modifiers & ~VIVA_MODIFIER_SHIFT;
+    // Return is the same in every modifier set: a line break with Shift,
+    // Option or Control (or any combination), otherwise a newline; a
+    // single-line field or one routing Return keeps it for the application.
+    if (key == VIVA_KEY_ENTER) {
+        if (multiline == 0 || enter_routing != 0) {
+            return 0;
+        }
+        if ((modifiers & (VIVA_MODIFIER_SHIFT | VIVA_MODIFIER_ALT | VIVA_MODIFIER_CONTROL)) != 0) {
+            return VIVA_TEXT_INSERT_LINE_BREAK;
+        }
+        return VIVA_TEXT_INSERT_NEWLINE;
+    }
+    if (base == VIVA_MODIFIER_ALT) {
+        switch (key) {
+            case VIVA_KEY_LEFT:
+                return shift ? VIVA_TEXT_MOVE_WORD_LEFT_AND_MODIFY_SELECTION : VIVA_TEXT_MOVE_WORD_LEFT;
+            case VIVA_KEY_RIGHT:
+                return shift ? VIVA_TEXT_MOVE_WORD_RIGHT_AND_MODIFY_SELECTION : VIVA_TEXT_MOVE_WORD_RIGHT;
+            case VIVA_KEY_BACKSPACE:
+                return shift ? 0 : VIVA_TEXT_DELETE_WORD_BACKWARD;
+            case VIVA_KEY_DELETE:
+                return shift ? 0 : VIVA_TEXT_DELETE_WORD_FORWARD;
+            default:
+                return 0;
+        }
+    }
+    if (base == VIVA_MODIFIER_META) {
+        switch (key) {
+            case VIVA_KEY_LEFT:
+                return shift ? VIVA_TEXT_MOVE_LINE_START_AND_MODIFY_SELECTION : VIVA_TEXT_MOVE_LINE_START;
+            case VIVA_KEY_RIGHT:
+                return shift ? VIVA_TEXT_MOVE_LINE_END_AND_MODIFY_SELECTION : VIVA_TEXT_MOVE_LINE_END;
+            case VIVA_KEY_UP:
+                return shift ? VIVA_TEXT_MOVE_DOCUMENT_START_AND_MODIFY_SELECTION : VIVA_TEXT_MOVE_DOCUMENT_START;
+            case VIVA_KEY_DOWN:
+                return shift ? VIVA_TEXT_MOVE_DOCUMENT_END_AND_MODIFY_SELECTION : VIVA_TEXT_MOVE_DOCUMENT_END;
+            case VIVA_KEY_BACKSPACE:
+                return shift ? 0 : VIVA_TEXT_DELETE_TO_LINE_START;
+            default:
+                return 0;
+        }
+    }
+    if (base != 0) {
+        return 0;
+    }
+    switch (key) {
+        case VIVA_KEY_BACKSPACE:
+            return VIVA_TEXT_DELETE_BACKWARD;
+        case VIVA_KEY_DELETE:
+            return VIVA_TEXT_DELETE_FORWARD;
+        case VIVA_KEY_LEFT:
+            return shift ? VIVA_TEXT_MOVE_LEFT_AND_MODIFY_SELECTION : VIVA_TEXT_MOVE_LEFT;
+        case VIVA_KEY_RIGHT:
+            return shift ? VIVA_TEXT_MOVE_RIGHT_AND_MODIFY_SELECTION : VIVA_TEXT_MOVE_RIGHT;
+        case VIVA_KEY_HOME:
+            return shift ? VIVA_TEXT_MOVE_DOCUMENT_START_AND_MODIFY_SELECTION : VIVA_TEXT_MOVE_DOCUMENT_START;
+        case VIVA_KEY_END:
+            return shift ? VIVA_TEXT_MOVE_DOCUMENT_END_AND_MODIFY_SELECTION : VIVA_TEXT_MOVE_DOCUMENT_END;
+        default:
+            return 0;
+    }
 }
 
 static BOOL viva_test_pointer_enabled(void) {
@@ -2443,10 +2516,33 @@ static int viva_navigation_command(SEL selector) {
     if (key == 0 && characters.length > 0) {
         key = viva_terminal_key_code([characters characterAtIndex:0]);
     }
+    int mods = viva_modifier_flags(event.modifierFlags);
+    // DisableIME keeps the host input method off the keys. A terminal that
+    // asked for it also takes named keys raw, while any other field (a masked
+    // secure field, for example) still gets its editing keys as text commands
+    // without consulting the input context.
+    if (_textDisableIME && !_textTerminal &&
+        !viva_text_input_row_key_is_raw(_textInputEnabled && _textPlaced, _hasMarkedText, key, command) &&
+        !viva_text_input_navigation_key_is_raw(_textInputEnabled && _textNavigationKeys, _hasMarkedText, key)) {
+        int directKey = characters.length == 0 ? 0 : viva_terminal_key_code([characters characterAtIndex:0]);
+        if (directKey == 0) {
+            directKey = key;
+        }
+        int directCommand = viva_text_input_direct_command(
+            _textInputEnabled, _textInputMultiline, _textEnterRouting && mods == 0, mods, directKey);
+        if (directCommand != 0) {
+            [self emitTextKind:VIVA_TEXT_COMMAND_EVENT
+                          text:@""
+                 selectedRange:NSMakeRange(0, 0)
+               replacementRange:NSMakeRange(NSNotFound, 0)
+                       command:directCommand];
+            return;
+        }
+    }
     if (!_textDisableIME &&
         !viva_text_input_row_key_is_raw(_textInputEnabled && _textPlaced, _hasMarkedText, key, command) &&
         !viva_text_input_navigation_key_is_raw(_textInputEnabled && _textNavigationKeys, _hasMarkedText, key) &&
-        viva_text_input_should_interpret_key_ex(_textInputEnabled, _textInputMultiline, _hasMarkedText, _textEnterRouting && viva_modifier_flags(event.modifierFlags) == 0, key)) {
+        viva_text_input_should_interpret_key_ex(_textInputEnabled, _textInputMultiline, _hasMarkedText, _textEnterRouting && mods == 0, key)) {
         [self interpretKeyEvent:event];
         return;
     }
@@ -4478,6 +4574,10 @@ static BOOL viva_window_paint_visible(NSWindow *window) {
         BOOL lineBreak = ([self returnKeyModifierFlags] & (NSEventModifierFlagShift | NSEventModifierFlagOption | NSEventModifierFlagControl)) != 0;
         command = lineBreak ? VIVA_TEXT_INSERT_LINE_BREAK : VIVA_TEXT_INSERT_NEWLINE;
     } else if (selector == @selector(insertTab:)) {
+        // If the input method declines Tab, do not replace a pending candidate.
+        if (_hasMarkedText) {
+            return;
+        }
         command = VIVA_TEXT_INSERT_TAB;
     } else if (selector == @selector(selectAll:)) {
         [self selectAll:nil];
@@ -4890,6 +4990,8 @@ static NSRect viva_screens_union(void) {
     int _windowMode;
     CGFloat _titlebarHeight;
     CGFloat _trafficLightScale;
+    BOOL _trafficLightsHidden;
+    BOOL _restoreTrafficLights;
     BOOL _placingTrafficLights;
     BOOL _trafficLightsPlacementPending;
     NSMutableArray<NSView *> *_titlebarWatched; /* views whose frame changes re-center the traffic lights */
@@ -4948,6 +5050,7 @@ static NSRect viva_screens_union(void) {
 - (int)setFullscreenAllMonitors;
 - (int)changeDecoration:(BOOL)decorated;
 - (void)setWindowTitle:(NSString *)title;
+- (void)setTrafficLightsHidden:(BOOL)hidden;
 - (BOOL)minimizeWindow;
 - (void)setDocumentPath:(NSString *)path edited:(BOOL)edited;
 - (void)setAlwaysOnTop:(BOOL)enabled;
@@ -5028,6 +5131,7 @@ static NSRect viva_screens_union(void) {
         _windowMode = windowMode;
         _titlebarHeight = config.titlebar_height > 0 ? config.titlebar_height : VIVA_DEFAULT_TITLEBAR_HEIGHT;
         _trafficLightScale = config.traffic_light_scale;
+        _trafficLightsHidden = config.hide_traffic_lights != 0;
         _closeInterceptEnabled = closeInterceptEnabled;
         _callbackHandle = callbackHandle;
         _hasAnchor = config.has_anchor != 0;
@@ -5384,6 +5488,12 @@ static NSRect viva_screens_union(void) {
     }
 }
 
+- (void)setTrafficLightsHidden:(BOOL)hidden {
+    _trafficLightsHidden = hidden;
+    _restoreTrafficLights = !hidden;
+    [self placeTrafficLights];
+}
+
 /* Centers the traffic lights in the app's titlebar strip and keeps them there.
  * AppKit moves the buttons back every time it lays the titlebar out (a resize,
  * becoming key, a theme change), and reports it as a frame change of the button
@@ -5398,6 +5508,13 @@ static NSRect viva_screens_union(void) {
     }
     _placingTrafficLights = YES;
     @try {
+        if ((_trafficLightsHidden || _restoreTrafficLights) && ![self isFullscreen]) {
+            for (int index = 0; index < 3; index++) {
+                NSButton *button = [_window standardWindowButton:viva_traffic_buttons[index]];
+                if (button.hidden != _trafficLightsHidden) button.hidden = _trafficLightsHidden;
+            }
+            _restoreTrafficLights = NO;
+        }
         viva_place_traffic_lights(_window, _titlebarHeight, _trafficLightScale);
     } @finally {
         _placingTrafficLights = NO;
@@ -5679,7 +5796,7 @@ static NSRect viva_screens_union(void) {
          * button back at the system's height without reporting the move as a
          * frame change, so keepTrafficLightsCentered never hears of it. */
         if (_windowMode == VIVA_WINDOW_CUSTOM_TITLEBAR) {
-            viva_place_traffic_lights(_window, _titlebarHeight, _trafficLightScale);
+            [self placeTrafficLights];
         }
     }
 }
@@ -6280,14 +6397,31 @@ static void viva_reset_profile_counters(void) {
     return NO;
 }
 
-/* A link the system opened this application with (a registered URL scheme). */
+static NSMutableData *viva_join_nul_strings(NSArray<NSString *> *items) {
+    NSMutableData *joined = [NSMutableData data];
+    for (NSString *item in items) {
+        const char *text = item.UTF8String;
+        if (text != NULL && text[0] != '\0') {
+            [joined appendBytes:text length:strlen(text) + 1];
+        }
+    }
+    return joined;
+}
+
+/* A link the system opened this application with (a registered URL scheme).
+ * AppKit also delivers opened documents here as file URLs, in one batch. */
 - (void)application:(NSApplication *)application openURLs:(NSArray<NSURL *> *)urls {
     (void)application;
+    NSMutableArray<NSString *> *strings = [NSMutableArray arrayWithCapacity:urls.count];
     for (NSURL *url in urls) {
-        const char *text = url.absoluteString.UTF8String;
-        if (text != NULL) {
-            vivaOpenURL(text);
+        NSString *absolute = url.absoluteString;
+        if (absolute.length > 0) {
+            [strings addObject:absolute];
         }
+    }
+    NSMutableData *joined = viva_join_nul_strings(strings);
+    if (joined.length > 0) {
+        vivaOpenURLs((const char *)joined.bytes, joined.length);
     }
 }
 
@@ -6305,11 +6439,9 @@ static void viva_reset_profile_counters(void) {
 
 - (void)application:(NSApplication *)application openFiles:(NSArray<NSString *> *)filenames {
     (void)application;
-    for (NSString *path in filenames) {
-        const char *text = path.UTF8String;
-        if (text != NULL) {
-            vivaOpenFile(text);
-        }
+    NSMutableData *joined = viva_join_nul_strings(filenames);
+    if (joined.length > 0) {
+        vivaOpenFiles((const char *)joined.bytes, joined.length);
     }
     [NSApp replyToOpenOrPrint:NSApplicationDelegateReplySuccess];
 }
@@ -7299,6 +7431,11 @@ void viva_view_close(void *view) {
     @autoreleasepool {
         [[(VivaMetalView *)view window] close];
     }
+}
+
+void viva_view_hide_traffic_lights(void *view, int hidden) {
+    VivaAppDelegate *delegate = (VivaAppDelegate *)[(NSView *)view window].delegate;
+    [delegate setTrafficLightsHidden:hidden != 0];
 }
 
 void viva_view_close_confirmed(void *view) {

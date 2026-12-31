@@ -12,6 +12,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/vivaui/viva/gfx"
 	"github.com/vivaui/viva/internal/platform"
 )
 
@@ -53,9 +54,11 @@ type FileFilter struct {
 }
 
 type OpenFileOptions struct {
-	Title         string
-	Filters       []FileFilter
-	AllowMultiple bool
+	Title string
+	// InitialDirectory is the starting folder. Empty uses the platform default.
+	InitialDirectory string
+	Filters          []FileFilter
+	AllowMultiple    bool
 }
 
 type OpenDirectoryOptions struct {
@@ -164,7 +167,10 @@ func clipboardTextOpen() (string, error) {
 		return "", windowsCallError("read clipboard", callErr)
 	}
 	size, _, _ := globalSize.Call(handle)
-	if size == 0 || size > maxClipboardBytes || size%2 != 0 {
+	// GlobalSize bounds the allocation, not the text. CF_UNICODETEXT ends
+	// at the first UTF-16 NUL and may have an odd byte of padding. Only
+	// expose complete code units to UTF16ToString.
+	if size < 2 || size > maxClipboardBytes {
 		return "", fmt.Errorf("windows: invalid clipboard text size %d", size)
 	}
 	memory, _, callErr := globalLock.Call(handle)
@@ -173,11 +179,7 @@ func clipboardTextOpen() (string, error) {
 	}
 	defer globalUnlock.Call(handle)
 	values := unsafe.Slice((*uint16)(pointer(memory)), int(size/2))
-	end := 0
-	for end < len(values) && values[end] != 0 {
-		end++
-	}
-	return syscall.UTF16ToString(values[:end]), nil
+	return syscall.UTF16ToString(values), nil
 }
 
 var pngFormatOnce sync.Once
@@ -528,6 +530,9 @@ func OpenFiles(options OpenFileOptions) ([]string, bool, error) {
 		if err := configureFileDialog(dialog, options.Title, options.Filters, flags, 0); err != nil {
 			return err
 		}
+		if err := setFileDialogDirectory(dialog, options.InitialDirectory); err != nil {
+			return err
+		}
 		status := uint32(comCall1(dialog, 3, dialogOwner()))
 		if status == dialogCanceled {
 			canceled = true
@@ -839,6 +844,11 @@ func notificationIconData(host, icon uintptr, title, body string) notifyIconData
 		BalloonIcon: icon,
 	}
 	copyUTF16(data.Tip[:], title)
+	// NIF_INFO with an empty szInfo withdraws a balloon instead of showing one,
+	// so a title-only notification is shown as the balloon's text.
+	if body == "" {
+		title, body = "", title
+	}
 	copyUTF16(data.InfoTitle[:], title)
 	copyUTF16(data.Info[:], body)
 	return data
@@ -878,7 +888,10 @@ func cursorHandle(shape uint8) (uintptr, error) {
 	if shape == cursorHidden {
 		return hiddenCursor()
 	}
-	if shape == 10 { // app.CursorGrabbing, kept numeric so backend shape IDs stay thin.
+	if shape == uint8(gfx.PointerCursorGrab) {
+		return grabCursorHandle()
+	}
+	if shape == uint8(gfx.PointerCursorGrabbing) {
 		return grabbingCursorHandle()
 	}
 	identifiers := [...]uintptr{32512, 32513, 32649, 32515, 32514, 32644, 32645, 32642, 32643, 32648}
@@ -1141,7 +1154,7 @@ func notificationIcon(host uintptr) uintptr {
 }
 
 // cursorHidden is the shape a surface that draws its own pointer asks for.
-const cursorHidden uint8 = 11
+const cursorHidden = uint8(gfx.PointerCursorHidden)
 
 var createCursor = user.NewProc("CreateCursor")
 

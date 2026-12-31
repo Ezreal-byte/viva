@@ -15,15 +15,21 @@ int viva_text_set_language(const char *language);
 // returns whether the fallback list changed.
 int viva_text_set_interface_fallbacks(const char *const *names, int count);
 
-// viva_interface_fallback_descriptors returns retained-by-cache CTFontDescriptors
-// for the configured interface fallback families, or nil when none are set.
+// viva_interface_fallback_descriptors returns an autoreleased NSArray of
+// CTFontDescriptors for the configured interface fallback families, or nil
+// when none are set. Callers under MRC must have an active autorelease pool.
 NSArray *viva_interface_fallback_descriptors(void);
 
-// viva_language_cascade returns the default fallback fonts CoreText picks for
-// font's face at the application's text language, in preference order, or nil
-// without a language or a cascade. The list is retained by the cache: the caller
-// does not release it.
+// viva_language_cascade returns an autoreleased NSArray of the default fallback
+// fonts CoreText picks for font's face at the application's text language, in
+// preference order, or nil without a language or a cascade. Callers under MRC
+// must have an active autorelease pool.
 NSArray *viva_language_cascade(CTFontRef font);
+
+// viva_apply_cascade_font copies base with cascade as its kCTFontCascadeListAttribute.
+// It consumes base's reference and returns a retained font, or base unchanged when
+// cascade is empty or copying fails.
+CTFontRef viva_apply_cascade_font(CTFontRef base, NSArray *cascade);
 
 // viva_language_font copies base with the cascade list for the application's text
 // language as its font fallback, taking the application's language over the

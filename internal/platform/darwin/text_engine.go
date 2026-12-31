@@ -100,6 +100,19 @@ func (engine *TextEngine) SetFontFamily(family string) {
 	engine.generation.Add(1)
 }
 
+func validFallbackFamily(raw string) string {
+	name := strings.TrimSpace(raw)
+	if name == "" || len(name) > 96 {
+		return ""
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f || r == ',' {
+			return ""
+		}
+	}
+	return name
+}
+
 // SetFontFallbacks implements gfx.FontFallbackAware: explicit fallback families
 // prepended before CoreText's language/system cascade list.
 func (engine *TextEngine) SetFontFallbacks(families ...string) {
@@ -107,7 +120,7 @@ func (engine *TextEngine) SetFontFallbacks(families ...string) {
 	defer engine.mutex.Unlock()
 	var cNames []*C.char
 	for _, raw := range families {
-		name := strings.TrimSpace(raw)
+		name := validFallbackFamily(raw)
 		if name == "" {
 			continue
 		}

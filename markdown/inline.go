@@ -224,7 +224,7 @@ func (d *Document) inline(s string, style Style, link string, depth int) {
 			if link == "" && depth < maxNesting {
 				if labelEnd, dest, end := d.findLink(s, i); end >= 0 {
 					flush(i)
-					if safeLink(dest) {
+					if d.linkAllowed(dest) {
 						d.inline(s[i+1:labelEnd], style, dest, depth+1)
 					} else {
 						d.inline(s[i+1:labelEnd], style, "", depth+1)
@@ -238,7 +238,11 @@ func (d *Document) inline(s string, style Style, link string, depth int) {
 			if link == "" && (i == 0 || !isWord(s[i-1])) {
 				if end := autolinkEnd(s, i); end > 0 {
 					flush(i)
-					d.spans = append(d.spans, Span{Text: s[i:end], Style: style, Link: s[i:end]})
+					dest := s[i:end]
+					if d.allowLink != nil && !d.linkAllowed(dest) {
+						dest = ""
+					}
+					d.spans = append(d.spans, Span{Text: s[i:end], Style: style, Link: dest})
 					i = end
 					text = i
 					continue
@@ -393,6 +397,37 @@ func (d *Document) findEmphasisEnd(s string, i, n int, c byte) int {
 	return -1
 }
 
+// linkTitleEnd finds the link's own closing parenthesis in the bounded
+// window charged by findLink. A title may contain a ')' or end with one.
+func linkTitleEnd(window string) int {
+	title := strings.TrimLeft(window, " \t")
+	if title == "" {
+		return -1
+	}
+	end := title[0]
+	switch end {
+	case '(':
+		end = ')'
+	case '"', '\'':
+	default:
+		return strings.IndexByte(window, ')')
+	}
+	for i := 1; i < len(title); i++ {
+		if title[i] == '\\' {
+			i++
+			continue
+		}
+		if title[i] == end {
+			rest := strings.TrimLeft(title[i+1:], " \t")
+			if len(rest) > 0 && rest[0] == ')' {
+				return len(window) - len(rest)
+			}
+			return -1
+		}
+	}
+	return -1
+}
+
 // findLink recognizes [label](destination) at s[i]. It returns where the label
 // ends (the index of "]"), the destination, and where the whole link ends; end
 // is -1 when s[i:] is not a link.
@@ -449,7 +484,7 @@ func (d *Document) findLink(s string, i int) (labelEnd int, dest string, end int
 		if !d.spend(len(window)) {
 			return 0, "", -1
 		}
-		close := strings.IndexByte(window, ')')
+		close := linkTitleEnd(window)
 		if close < 0 {
 			return 0, "", -1
 		}
@@ -458,8 +493,23 @@ func (d *Document) findLink(s string, i int) (labelEnd int, dest string, end int
 	return labelEnd, dest, k + 1
 }
 
-// safeLink reports whether dest is a destination worth making clickable.
-func safeLink(dest string) bool {
+// SafeLink reports whether dest uses an allowed default scheme (http://,
+// https://, or mailto:) and passes basic structural destination checks.
+func SafeLink(dest string) bool {
+	return validLinkDest(dest) && hasSafeScheme(dest)
+}
+
+func (d *Document) linkAllowed(dest string) bool {
+	if !validLinkDest(dest) {
+		return false
+	}
+	if d.allowLink != nil {
+		return d.allowLink(dest)
+	}
+	return hasSafeScheme(dest)
+}
+
+func validLinkDest(dest string) bool {
 	if dest == "" || len(dest) > maxLink {
 		return false
 	}
@@ -468,12 +518,13 @@ func safeLink(dest string) bool {
 			return false
 		}
 	}
-	lower := dest
-	if len(lower) > 8 {
-		lower = lower[:8]
-	}
-	lower = strings.ToLower(lower)
-	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "mailto:")
+	return true
+}
+
+func hasSafeScheme(dest string) bool {
+	return (len(dest) >= 7 && asciiEqualFold(dest[:7], "http://")) ||
+		(len(dest) >= 8 && asciiEqualFold(dest[:8], "https://")) ||
+		(len(dest) >= 7 && asciiEqualFold(dest[:7], "mailto:"))
 }
 
 // autolinkEnd returns where the bare http(s) address starting at s[i] ends, or 0

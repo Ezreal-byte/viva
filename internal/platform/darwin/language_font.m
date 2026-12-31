@@ -122,7 +122,7 @@ NSArray *viva_language_cascade(CTFontRef font) {
     }
 }
 
-static CTFontRef viva_apply_cascade_font(CTFontRef base, NSArray *cascade) {
+CTFontRef viva_apply_cascade_font(CTFontRef base, NSArray *cascade) {
     if (base == NULL || cascade.count == 0) {
         return base;
     }

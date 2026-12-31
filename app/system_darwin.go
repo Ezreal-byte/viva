@@ -63,7 +63,8 @@ func nativeOpenFiles(options OpenFileOptions) ([]string, error) {
 		filters[index] = darwinplatform.FileFilter{Name: filter.Name, Pattern: filter.Pattern}
 	}
 	paths, canceled, err := darwinplatform.OpenFiles(darwinplatform.OpenFileOptions{
-		Title: options.Title, Filters: filters, AllowMultiple: options.AllowMultiple,
+		Title: options.Title, InitialDirectory: options.InitialDirectory,
+		Filters: filters, AllowMultiple: options.AllowMultiple,
 		ShowHiddenFiles: options.ShowHiddenFiles,
 	})
 	if canceled {
@@ -165,6 +166,9 @@ func nativeShowFatalError(title, message string) { darwinplatform.ShowFatalError
 
 func nativeMonospaceFamilies() []string { return darwinplatform.MonospaceFamilies() }
 func nativeFontFamilies() []string      { return darwinplatform.FontFamilies() }
+func nativeFontFamilyInfos() []FontFamilyInfo {
+	return convertFontFamilyInfos(darwinplatform.FontFamilyInfos())
+}
 
 func nativeFontWeights(family string) []int { return darwinplatform.FontWeights(family) }
 func nativeMonoFaceWeights(face gfx.MonoFace) []int {

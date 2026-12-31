@@ -129,6 +129,20 @@ func (rasterizer *directRasterizer) buildFontFallback(names []string) uintptr {
 	return fallback
 }
 
+func (rasterizer *directRasterizer) releaseInterfaceFallbacks() {
+	kept := rasterizer.fallbacks[:0]
+	for index := range rasterizer.fallbacks {
+		entry := rasterizer.fallbacks[index]
+		if entry.fallbackRev > 0 {
+			release(&entry.fallback)
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	clear(rasterizer.fallbacks[len(kept):])
+	rasterizer.fallbacks = kept
+}
+
 func (rasterizer *directRasterizer) releaseFontFallbacks() {
 	for index := range rasterizer.fallbacks {
 		release(&rasterizer.fallbacks[index].fallback)

@@ -1,5 +1,3 @@
-//go:build darwin && !ios
-
 package darwin
 
 /*
@@ -31,10 +29,12 @@ type FileFilter struct {
 }
 
 type OpenFileOptions struct {
-	Title           string
-	Filters         []FileFilter
-	AllowMultiple   bool
-	ShowHiddenFiles bool
+	Title string
+	// InitialDirectory is the starting folder. Empty uses the platform default.
+	InitialDirectory string
+	Filters          []FileFilter
+	AllowMultiple    bool
+	ShowHiddenFiles  bool
 }
 
 type OpenDirectoryOptions struct {
@@ -207,10 +207,10 @@ func vivaSystemAppearanceChanged() {
 // lastCursorShape is the highest shape number the native side knows. A number
 // beyond it is refused here, without a trip to the main thread, which the native
 // side would also refuse with the same words.
-const lastCursorShape = 11
+const lastCursorShape = uint8(gfx.PointerCursorGrab)
 
 func SetCursorShape(shape uint8) error {
-	if shape > lastCursorShape {
+	if shape == uint8(gfx.PointerCursorImage) || shape > lastCursorShape {
 		return fmt.Errorf("darwin: set cursor: invalid cursor shape %d", shape)
 	}
 	var nativeError *C.char
@@ -240,6 +240,11 @@ func OpenFiles(options OpenFileOptions) ([]string, bool, error) {
 		return nil, false, err
 	}
 	defer C.free(unsafe.Pointer(title))
+	directory, err := systemCString("initial directory", options.InitialDirectory)
+	if err != nil {
+		return nil, false, err
+	}
+	defer C.free(unsafe.Pointer(directory))
 	extensions, err := allowedExtensions(options.Filters)
 	if err != nil {
 		return nil, false, err
@@ -253,7 +258,7 @@ func OpenFiles(options OpenFileOptions) ([]string, bool, error) {
 	var nativeError *C.char
 	status := C.viva_system_open_files(
 		title,
-		nil,
+		directory,
 		nativeStringPointer(nativeExtensions),
 		C.size_t(len(nativeExtensions)),
 		C.int(systemBoolInt(options.AllowMultiple)),
